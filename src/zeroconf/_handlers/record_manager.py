@@ -181,12 +181,17 @@ class RecordManager:
             new = cache.async_add_records(address_adds, self._evicted)
             if cache.async_add_records(other_adds, self._evicted):
                 new = True
-        # Completion callbacks may register listeners that never saw the evicted records.
-        listeners = set(self.listeners) if self._evicted else None
+        # Taken before the completion callbacks, which may raise or
+        # register listeners that never saw the evicted records.
+        evicted = self._evicted
+        listeners = None
+        if evicted:
+            self._evicted = []
+            listeners = set(self.listeners)
         if updates:
             self.async_updates_complete(new)
         if listeners is not None:
-            self._async_updates_evicted(now, listeners)
+            self._async_updates_evicted(now, listeners, evicted)
 
     def _async_merge_address(self, record: DNSAddress) -> DNSAddress | None:
         """Return the cached copy of the AAAA, keeping one per address and preferring a scoped one."""
@@ -219,11 +224,9 @@ class RecordManager:
         listener.async_update_records_complete()
         self.zc.async_notify_all()
 
-    def _async_updates_evicted(self, now: _float, listeners: set) -> None:
-        """Send evicted records no longer cached to ``listeners`` still registered, as their own batch."""
+    def _async_updates_evicted(self, now: _float, listeners: set, evicted: list) -> None:
+        """Send ``evicted`` records no longer cached to ``listeners`` still registered, as their own batch."""
         cache = self.cache
-        evicted = self._evicted
-        self._evicted = []
         updates: list[RecordUpdate] = []
         for record in evicted:
             if TYPE_CHECKING:
