@@ -682,6 +682,21 @@ async def test_service_browser_cancel_async_context_manager(aiozc: AsyncZeroconf
 
 
 @pytest.mark.asyncio
+async def test_async_register_and_update_service_without_port(
+    aiozc: AsyncZeroconf, quick_timing: None
+) -> None:
+    """A service without a port is rejected instead of failing while announcing."""
+    type_ = "_test-no-port._tcp.local."
+    info = ServiceInfo(type_, f"name.{type_}", addresses=[socket.inet_aton("127.0.0.1")])
+
+    with pytest.raises(ValueError, match="needs a port"):
+        await aiozc.async_register_service(info)
+    with pytest.raises(ValueError, match="needs a port"):
+        await aiozc.async_update_service(info)
+    assert not aiozc.zeroconf.registry.async_get_service_infos()
+
+
+@pytest.mark.asyncio
 async def test_async_unregister_all_services(aiozc: AsyncZeroconf, quick_timing: None) -> None:
     """Test unregistering all services."""
     type_ = "_test1-srvc-type._tcp.local."

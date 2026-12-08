@@ -98,6 +98,12 @@ _REGISTER_BROADCASTS = 3
 _PROBE_RANDOM_DELAY_INTERVAL = (150, 250)  # ms
 
 
+def _check_service_port(info: ServiceInfo) -> None:
+    """Reject a service without a port; it cannot be encoded in the SRV record."""
+    if info.port is None:
+        raise ValueError(f"ServiceInfo {info.name!r} needs a port to be registered")
+
+
 def async_send_with_transport(
     log_debug: bool,
     transport: _WrappedTransport,
@@ -335,6 +341,7 @@ class Zeroconf(QuietLogger):
             info.host_ttl = ttl
             info.other_ttl = ttl
 
+        _check_service_port(info)
         info.set_server_if_missing()
         await self.async_wait_for_start()
         await self.async_check_service(info, allow_name_change, cooperating_responders, strict)
@@ -478,6 +485,7 @@ class Zeroconf(QuietLogger):
 
         Returns an awaitable that completes once the rebroadcasts finish.
         """
+        _check_service_port(info)
         self.registry.async_update(info)
         return asyncio.ensure_future(self._async_broadcast_service(info, _REGISTER_TIME, None))
 
