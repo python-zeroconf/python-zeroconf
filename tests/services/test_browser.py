@@ -2101,3 +2101,22 @@ async def test_browser_reports_cached_ptr_with_differently_cased_owner(aiozc: As
     assert events == [(type_, alias, ServiceStateChange.Added)]
     assert alias in browser.query_scheduler._next_scheduled_for_alias
     await browser.async_cancel()
+
+
+@pytest.mark.asyncio
+async def test_browser_drops_refresh_when_response_says_goodbye_and_resends_ptr(aiozc: AsyncZeroconf) -> None:
+    """A goodbye wins over a live copy of the same PTR in one response, in the cache and the scheduler."""
+    type_ = "_http._tcp.local."
+    alias = f"x.{type_}"
+    zc, browser, events = await _start_browser(aiozc, type_)
+    ptr = r.DNSPointer(type_, const._TYPE_PTR, const._CLASS_IN, 4500, alias)
+    zc.record_manager.async_updates_from_response(mock_incoming_msg([ptr]))
+    goodbye = r.DNSPointer(type_, const._TYPE_PTR, const._CLASS_IN, 0, alias)
+    fresh = r.DNSPointer(type_, const._TYPE_PTR, const._CLASS_IN, 4500, alias)
+    zc.record_manager.async_updates_from_response(mock_incoming_msg([goodbye, fresh]))
+    await asyncio.sleep(0)
+
+    assert zc.cache.current_entry_with_name_and_alias(type_, alias) is None
+    assert alias not in browser.query_scheduler._next_scheduled_for_alias
+    assert events == [(type_, alias, ServiceStateChange.Added), (type_, alias, ServiceStateChange.Removed)]
+    await browser.async_cancel()

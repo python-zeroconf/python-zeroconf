@@ -796,3 +796,28 @@ def test_cache_total_records_invariant_under_mixed_ops() -> None:
         cache.async_add_records([rec])
         assert cache._total_records == actual()
     assert cache._total_records == const._MAX_CACHE_RECORDS
+
+
+def test_record_manager_goodbye_at_cap_frees_its_slot_before_additions() -> None:
+    """At the cap, a goodbye makes room for an addition in the same response and is reported once."""
+    zc = unittest.mock.Mock(cache=r.DNSCache())
+    manager = RecordManager(zc)
+    listener = _CapturingListener()
+    manager.listeners.add(listener)
+    now = r.current_time_millis()
+    _fill_to_cap(zc.cache, now)
+
+    manager.async_updates_from_response(
+        mock_incoming_msg(
+            [
+                _addr("trigger.local.", 0xFFFF, created=now),
+                _addr("fill-0.local.", 0, ttl=0, created=now),
+            ]
+        )
+    )
+
+    assert zc.cache.async_get_unique(_addr("fill-0.local.", 0)) is None
+    assert zc.cache.async_get_unique(_addr("fill-1.local.", 1)) is not None
+    assert zc.cache.async_get_unique(_addr("trigger.local.", 0xFFFF)) is not None
+    reported = [update.new.name for batch in listener.batches for update in batch]
+    assert reported.count("fill-0.local.") == 1

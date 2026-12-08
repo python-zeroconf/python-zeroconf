@@ -143,8 +143,24 @@ class RecordManager:
         if unique_types:
             cache.async_mark_unique_records_older_than_1s_to_expire(unique_types, answers, now)
 
+        if removes and (other_adds or address_adds):
+            # A goodbye wins over a live copy of the same record in this
+            # response, in the cache and in what listeners see.
+            address_adds = [add for add in address_adds if add not in removes]
+            other_adds = [add for add in other_adds if add not in removes]
+            updates = [
+                update for update in updates if update.new not in removes or update.new.is_expired(now)
+            ]
+
         if updates:
             self.async_updates(now, updates)
+        # Removes are processed after the updates since
+        # ServiceInfo could generate an un-needed query
+        # because the data was not yet populated.
+        # They go before the adds so a goodbye frees its
+        # slot rather than an addition evicting another record.
+        if removes:
+            cache.async_remove_records(removes)
         # The cache adds must be processed AFTER we trigger
         # the updates since we compare existing data
         # with the new data and updating the cache
@@ -165,11 +181,6 @@ class RecordManager:
             new = cache.async_add_records(address_adds, self._evicted)
             if cache.async_add_records(other_adds, self._evicted):
                 new = True
-        # Removes are processed last since
-        # ServiceInfo could generate an un-needed query
-        # because the data was not yet populated.
-        if removes:
-            cache.async_remove_records(removes)
         # Completion callbacks may register listeners that never saw the evicted records.
         listeners = set(self.listeners) if self._evicted else None
         if updates:
