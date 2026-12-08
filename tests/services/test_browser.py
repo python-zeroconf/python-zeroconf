@@ -1726,6 +1726,20 @@ def test_service_browser_aaaa_scope_variant_does_not_trigger_update(zc: Zeroconf
         browser.cancel()
 
 
+async def _start_browser(
+    aiozc: AsyncZeroconf, type_: str | list[str]
+) -> tuple[Zeroconf, AsyncServiceBrowser, list[tuple[str, str, ServiceStateChange]]]:
+    """Start a browser for one or more types that records (service_type, name, state_change) events."""
+    zc = aiozc.zeroconf
+    await zc.async_wait_for_start()
+    events: list[tuple[str, str, ServiceStateChange]] = []
+
+    def on_change(zeroconf, service_type, name, state_change):
+        events.append((service_type, name, state_change))
+
+    return zc, AsyncServiceBrowser(zc, type_, handlers=[on_change]), events
+
+
 def _flood_ptrs(zc: Zeroconf, type_: str, count: int) -> None:
     """Feed ``count`` distinct long-lived PTRs for ``type_`` through the record manager."""
     out = r.DNSOutgoing(const._FLAGS_QR_RESPONSE)
@@ -1741,15 +1755,7 @@ def _flood_ptrs(zc: Zeroconf, type_: str, count: int) -> None:
 async def test_browser_cancels_refresh_for_records_evicted_by_cache_cap(aiozc: AsyncZeroconf) -> None:
     """PTRs evicted by the cache size cap are reported removed and leave the query scheduler."""
     type_ = "_http._tcp.local."
-    zc = aiozc.zeroconf
-    await zc.async_wait_for_start()
-    removed: list[str] = []
-
-    def on_change(zeroconf, service_type, name, state_change):
-        if state_change is ServiceStateChange.Removed:
-            removed.append(name)
-
-    browser = AsyncServiceBrowser(zc, type_, handlers=[on_change])
+    zc, browser, events = await _start_browser(aiozc, type_)
     overflow = 100
     _flood_ptrs(zc, type_, const._MAX_CACHE_RECORDS + overflow)
     await asyncio.sleep(0)
@@ -1757,7 +1763,7 @@ async def test_browser_cancels_refresh_for_records_evicted_by_cache_cap(aiozc: A
     scheduler = browser.query_scheduler
     assert len(scheduler._next_scheduled_for_alias) <= const._MAX_CACHE_RECORDS
     assert f"i000000.{type_}" not in scheduler._next_scheduled_for_alias
-    assert len(removed) >= overflow
+    assert sum(state is ServiceStateChange.Removed for _, _, state in events) >= overflow
     await browser.async_cancel()
 
 
@@ -1811,14 +1817,7 @@ async def test_browser_reports_removed_for_ptr_added_and_evicted_in_one_response
 ) -> None:
     """A PTR added and evicted by the same response ends with a Removed event."""
     type_ = "_http._tcp.local."
-    zc = aiozc.zeroconf
-    await zc.async_wait_for_start()
-    events: list[tuple[str, ServiceStateChange]] = []
-
-    def on_change(zeroconf, service_type, name, state_change):
-        events.append((name, state_change))
-
-    browser = AsyncServiceBrowser(zc, type_, handlers=[on_change])
+    zc, browser, events = await _start_browser(aiozc, type_)
     _flood_ptrs(zc, "_other._tcp.local.", const._MAX_CACHE_RECORDS)
     zc.record_manager.async_updates_from_response(
         mock_incoming_msg(
@@ -1830,7 +1829,7 @@ async def test_browser_reports_removed_for_ptr_added_and_evicted_in_one_response
     )
     await asyncio.sleep(0)
 
-    assert [state for name, state in events if name == f"a.{type_}"][-1] is ServiceStateChange.Removed
+    assert [state for _, name, state in events if name == f"a.{type_}"][-1] is ServiceStateChange.Removed
     assert f"a.{type_}" not in browser.query_scheduler._next_scheduled_for_alias
     await browser.async_cancel()
 
@@ -1853,20 +1852,6 @@ async def test_query_scheduler_keys_aliases_case_insensitively(aiozc: AsyncZeroc
 
     scheduler.cancel_ptr_refresh(r.DNSPointer(type_, const._TYPE_PTR, const._CLASS_IN, 0, f"X.{type_}"))
     assert scheduler._next_scheduled_for_alias == {}
-
-
-async def _start_browser(
-    aiozc: AsyncZeroconf, type_: str | list[str]
-) -> tuple[Zeroconf, AsyncServiceBrowser, list[tuple[str, str, ServiceStateChange]]]:
-    """Start a browser for one or more types that records (service_type, name, state_change) events."""
-    zc = aiozc.zeroconf
-    await zc.async_wait_for_start()
-    events: list[tuple[str, str, ServiceStateChange]] = []
-
-    def on_change(zeroconf, service_type, name, state_change):
-        events.append((service_type, name, state_change))
-
-    return zc, AsyncServiceBrowser(zc, type_, handlers=[on_change]), events
 
 
 @pytest.mark.asyncio
@@ -2062,5 +2047,42 @@ async def test_browser_base_added_with_subtype_goodbye_keeps_refresh(aiozc: Asyn
     )
     await asyncio.sleep(0)
     assert (type_, alias, ServiceStateChange.Removed) not in events
+    assert browser.query_scheduler._next_scheduled_for_alias[alias].name == type_
+    await browser.async_cancel()
+
+
+@pytest.mark.asyncio
+async def test_browser_resolves_subtype_removals_when_subclass_skips_complete(aiozc: AsyncZeroconf) -> None:
+    """Subtype removals left by an async_update_records_complete override are resolved on the next batch."""
+    type_ = "_http._tcp.local."
+    subtype = f"_printer._sub.{type_}"
+    alias = f"x.{type_}"
+    zc = aiozc.zeroconf
+    await zc.async_wait_for_start()
+
+    class _NoCompleteBrowser(AsyncServiceBrowser):
+        def async_update_records_complete(self) -> None:
+            """Skip the base completion step."""
+
+    browser = _NoCompleteBrowser(zc, type_, handlers=[lambda **kwargs: None])
+    zc.record_manager.async_updates_from_response(
+        mock_incoming_msg(
+            [
+                r.DNSPointer(type_, const._TYPE_PTR, const._CLASS_IN, 4500, alias),
+                r.DNSPointer(subtype, const._TYPE_PTR, const._CLASS_IN, 4500, alias),
+            ]
+        )
+    )
+    browser.query_scheduler.cancel_ptr_refresh(
+        r.DNSPointer(subtype, const._TYPE_PTR, const._CLASS_IN, 0, alias)
+    )
+    zc.record_manager.async_updates_from_response(
+        mock_incoming_msg([r.DNSPointer(subtype, const._TYPE_PTR, const._CLASS_IN, 0, alias)])
+    )
+    assert alias not in browser.query_scheduler._next_scheduled_for_alias
+
+    zc.record_manager.async_updates_from_response(
+        mock_incoming_msg([r.DNSText(f"other.{type_}", const._TYPE_TXT, const._CLASS_IN, 4500, b"")])
+    )
     assert browser.query_scheduler._next_scheduled_for_alias[alias].name == type_
     await browser.async_cancel()

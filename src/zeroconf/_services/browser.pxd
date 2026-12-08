@@ -108,7 +108,7 @@ cdef class _ServiceBrowserBase(RecordUpdateListener):
     cdef public cython.set types
     cdef dict _types_by_key
     cdef set _type_keys
-    cdef public list _subtype_removals
+    cdef list _subtype_removals
     cdef public object zc
     cdef DNSCache _cache
     cdef object _loop

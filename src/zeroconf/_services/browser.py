@@ -633,6 +633,8 @@ class _ServiceBrowserBase(RecordUpdateListener):
 
     def async_update_records(self, zc: Zeroconf, now: float_, records: list[RecordUpdate_]) -> None:
         """Handle record updates for the browsed types inside the event loop."""
+        # Resolve any removals a subclass's async_update_records_complete left behind.
+        self._async_resolve_subtype_removals()
         for record_update in records:
             record = record_update.new
             old_record = record_update.old
@@ -650,7 +652,7 @@ class _ServiceBrowserBase(RecordUpdateListener):
                 type_keys = self._type_keys.intersection(cached_possible_types(pointer.key))
                 if not type_keys:
                     continue
-                # The scheduler holds one refresh per alias, so update it once per PTR rather than per type.
+                # The scheduler holds one refresh per alias, so it is updated once per PTR.
                 if old_record is not None and not pointer.is_expired(now):
                     self.query_scheduler.reschedule_ptr_first_refresh(pointer)
                     continue
@@ -695,8 +697,7 @@ class _ServiceBrowserBase(RecordUpdateListener):
 
         This method is expected to be overridden by subclasses.
         """
-        if self._subtype_removals:
-            self._async_resolve_subtype_removals()
+        self._async_resolve_subtype_removals()
         for pending in self._pending_handlers.items():
             self._fire_service_state_changed_event(pending)
         self._pending_handlers.clear()
@@ -716,6 +717,8 @@ class _ServiceBrowserBase(RecordUpdateListener):
 
     def _async_resolve_subtype_removals(self) -> None:
         """Keep services whose base PTR is still cached after a subtype PTR went away; remove the rest."""
+        if not self._subtype_removals:
+            return
         removals = self._subtype_removals
         self._subtype_removals = []
         now = current_time_millis()
@@ -724,8 +727,7 @@ class _ServiceBrowserBase(RecordUpdateListener):
             if base is not None and not base.is_expired(now):
                 if TYPE_CHECKING:
                     base = cast(DNSPointer, base)
-                # Replace rather than reschedule: a refresh within the churn window would keep
-                # querying the subtype name.
+                # Replace: rescheduling within the churn window would keep querying the subtype name.
                 self.query_scheduler.cancel_ptr_refresh(pointer)
                 self.query_scheduler.reschedule_ptr_first_refresh(base)
                 continue
@@ -842,8 +844,7 @@ class ServiceBrowser(_ServiceBrowserBase, threading.Thread):
 
         This method will be run in the event loop.
         """
-        if self._subtype_removals:
-            self._async_resolve_subtype_removals()
+        self._async_resolve_subtype_removals()
         for pending in self._pending_handlers.items():
             self.queue.put(pending)
         self._pending_handlers.clear()

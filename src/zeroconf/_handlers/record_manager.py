@@ -171,7 +171,7 @@ class RecordManager:
         if removes:
             cache.async_remove_records(removes)
         # Completion callbacks may register listeners that never saw the evicted records.
-        listeners = self.listeners.copy() if self._evicted else None
+        listeners = set(self.listeners) if self._evicted else None
         if updates:
             self.async_updates_complete(new)
         if listeners is not None:
@@ -215,18 +215,16 @@ class RecordManager:
         self._evicted = []
         updates: list[RecordUpdate] = []
         for record in evicted:
-            store = cache.cache.get(record.key)
-            if store is not None and record in store:
+            if TYPE_CHECKING:
+                record = cast(_UniqueRecordsType, record)
+            if cache.async_get_unique(record) is not None:
                 continue
             # Zero the TTL so listeners that check is_expired treat the
             # eviction as a removal.
             record._set_created_ttl(record.created, 0)
             updates.append(RecordUpdate(record, record))
-        # Never empty: the last record evicted by a response is not re-added after it.
-        current = self.listeners
+        listeners = listeners.intersection(self.listeners)
         for listener in listeners:
-            if listener in current:
-                listener.async_update_records(self.zc, now, updates)
+            listener.async_update_records(self.zc, now, updates)
         for listener in listeners:
-            if listener in current:
-                listener.async_update_records_complete()
+            listener.async_update_records_complete()
