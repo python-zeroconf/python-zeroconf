@@ -2140,3 +2140,36 @@ async def test_async_browser_fires_each_event_once_when_a_handler_raises(aiozc: 
 
     assert [event[1] for event in events] == [f"{n}.{type_}" for n in "abcd"]
     await browser.async_cancel()
+
+
+@pytest.mark.asyncio
+async def test_browser_updates_match_record_names_case_insensitively(aiozc: AsyncZeroconf) -> None:
+    """A TXT record whose instance name differs only in case still fires Updated."""
+    type_ = "_http._tcp.local."
+    zc, browser, events = await _start_browser(aiozc, type_)
+    name = "X._HTTP._TCP.local."
+    zc.record_manager.async_updates_from_response(
+        mock_incoming_msg([r.DNSText(name, const._TYPE_TXT, const._CLASS_IN, 4500, b"\x03a=b")])
+    )
+    await asyncio.sleep(0)
+    assert events == [(type_, name, ServiceStateChange.Updated)]
+    await browser.async_cancel()
+
+
+@pytest.mark.asyncio
+async def test_browser_address_updates_keep_mixed_case_type_spelling(aiozc: AsyncZeroconf) -> None:
+    """An address update reaches a service through its SRV and reports the browser's type spelling."""
+    type_ = "_Http._tcp.local."
+    name = "x._http._tcp.local."
+    zc, browser, events = await _start_browser(aiozc, type_)
+    zc.cache.async_add_records(
+        [r.DNSService(name, const._TYPE_SRV, const._CLASS_IN, 120, 0, 0, 80, "host.local.")]
+    )
+    zc.record_manager.async_updates_from_response(
+        mock_incoming_msg(
+            [r.DNSAddress("host.local.", const._TYPE_A, const._CLASS_IN, 120, socket.inet_aton("10.0.0.1"))]
+        )
+    )
+    await asyncio.sleep(0)
+    assert events == [(type_, name, ServiceStateChange.Updated)]
+    await browser.async_cancel()
