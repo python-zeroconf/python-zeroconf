@@ -28,6 +28,8 @@ cdef cython.set _TYPE_A_AAAA_RECORDS
 
 cdef object _resolve_all_futures_to_none
 
+cdef bint _type_ends_with(str type_, str suffix)
+
 cdef object _TYPE_SRV
 cdef object _TYPE_TXT
 cdef object _TYPE_A

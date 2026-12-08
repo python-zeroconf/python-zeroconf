@@ -2086,3 +2086,18 @@ async def test_browser_resolves_subtype_removals_when_subclass_skips_complete(ai
     )
     assert browser.query_scheduler._next_scheduled_for_alias[alias].name == type_
     await browser.async_cancel()
+
+
+@pytest.mark.asyncio
+async def test_browser_reports_cached_ptr_with_differently_cased_owner(aiozc: AsyncZeroconf) -> None:
+    """A browser started after a case-variant PTR was cached reports it as it would a live one."""
+    type_ = "_http._tcp.local."
+    alias = f"x.{type_}"
+    aiozc.zeroconf.cache.async_add_records(
+        [r.DNSPointer("_HTTP._TCP.local.", const._TYPE_PTR, const._CLASS_IN, 4500, alias)]
+    )
+    _, browser, events = await _start_browser(aiozc, type_)
+    await asyncio.sleep(0)
+    assert events == [(type_, alias, ServiceStateChange.Added)]
+    assert alias in browser.query_scheduler._next_scheduled_for_alias
+    await browser.async_cancel()
