@@ -112,7 +112,7 @@ class DNSCache:
 
         :param now: The current time in milliseconds.
         """
-        if not self._expire_heap:
+        if not self._expire_heap and not self._evicted:
             return []
 
         expired: list[DNSRecord] = []
@@ -130,6 +130,9 @@ class DNSCache:
 
         self._maybe_rebuild_heap()
         self.async_remove_records(expired)
+        # Evictions from callers that bypass RecordManager are reported here.
+        if self._evicted:
+            expired.extend(self.async_pop_evicted())
         return expired
 
     def async_get_address(self, entry: DNSAddress) -> DNSAddress | None:

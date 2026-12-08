@@ -599,6 +599,20 @@ def test_cache_eviction_reports_evicted_records_as_expired() -> None:
     assert cache.async_pop_evicted() == []
 
 
+def test_cache_expire_reports_undrained_evictions() -> None:
+    """Evictions nobody drained are returned by the next async_expire."""
+    cache = r.DNSCache()
+    now = r.current_time_millis()
+    cache.async_add_records(
+        _addr(f"fill-{i}.local.", i, ttl=2_000_000, created=now + i) for i in range(const._MAX_CACHE_RECORDS)
+    )
+    cache.async_add_records([_addr("trigger.local.", 0xFFFF, created=now)])
+
+    assert [record.name for record in cache.async_expire(now)] == ["fill-0.local."]
+    assert cache._evicted == []
+    assert cache._total_records == const._MAX_CACHE_RECORDS
+
+
 def test_cache_dnsnsec_at_cap_evicts_prior_record() -> None:
     """A single DNSNsec arriving at the cap evicts one prior record and stays reachable."""
     cache = r.DNSCache()
