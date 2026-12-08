@@ -63,8 +63,8 @@ class DNSCache:
     # Functions prefixed with async_ are NOT threadsafe and must
     # be run in the event loop.
 
-    def async_add_records(self, entries: Iterable[DNSRecord]) -> bool:
-        """Add multiple records.
+    def async_add_records(self, entries: Iterable[DNSRecord], evicted: list | None = None) -> bool:
+        """Add multiple records, appending any the size cap evicts to ``evicted``.
 
         Returns true if any of the records were not in the cache.
 
@@ -72,7 +72,7 @@ class DNSCache:
         """
         new = False
         for entry in entries:
-            if self._async_add(entry):
+            if self._async_add(entry, evicted):
                 new = True
         return new
 
@@ -247,7 +247,7 @@ class DNSCache:
         """Return a copy of the list of current cache names."""
         return list(self.cache)
 
-    def _async_add(self, record: _DNSRecord) -> bool:
+    def _async_add(self, record: _DNSRecord, evicted: list | None) -> bool:
         """Store a record, returning True when it was not cached before.
 
         Event loop only; not threadsafe.
@@ -265,7 +265,7 @@ class DNSCache:
         # flood of unique-name records from growing the cache without
         # bound (RFC 6762 §10 advisory caching, defense-in-depth).
         if is_new and self._total_records >= _MAX_CACHE_RECORDS:
-            self._async_evict_oldest()
+            self._async_evict_oldest(evicted)
             # The victim may have been the last record under
             # ``record.key``, in which case ``_remove_key`` deleted
             # the bucket. Re-fetch before creating below.
@@ -294,7 +294,7 @@ class DNSCache:
             service_store[service_record] = service_record
         return new
 
-    def _async_evict_oldest(self) -> None:
+    def _async_evict_oldest(self, evicted: list | None) -> None:
         """Drop the closest-to-expiration record to make room for a new one."""
         while self._expire_heap:
             when_record = heappop(self._expire_heap)
@@ -302,6 +302,8 @@ class DNSCache:
             if self._expirations.get(record) != when_record[0]:
                 continue
             self._async_remove(record)
+            if evicted is not None:
+                evicted.append(record)
             return
 
     def _async_remove(self, record: _DNSRecord) -> None:
@@ -318,7 +320,7 @@ class DNSCache:
         # It would be better if we made a copy instead of mutating the record
         # in place, but records currently don't have a copy method.
         record._set_created_ttl(now, ttl)
-        self._async_add(record)
+        self._async_add(record, None)
 
     def _maybe_rebuild_heap(self) -> None:
         """Rebuild ``_expire_heap`` when stale entries dominate live ones."""

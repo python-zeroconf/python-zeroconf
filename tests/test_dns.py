@@ -541,3 +541,12 @@ def test_rrset_does_not_consider_ttl():
     assert rrset2.suppresses(longarec)
     assert rrset2.suppresses(mediumarec)
     assert rrset2.suppresses(shortarec)
+
+
+def test_dns_question_answered_by_ignores_case() -> None:
+    """A question is answered by a record whose name differs only in case."""
+    question = r.DNSQuestion("_HTTP._TCP.local.", const._TYPE_PTR, const._CLASS_IN)
+    record = r.DNSPointer("_http._tcp.local.", const._TYPE_PTR, const._CLASS_IN, 4500, "x._http._tcp.local.")
+    assert question.answered_by(record)
+    other = r.DNSPointer("_ipp._tcp.local.", const._TYPE_PTR, const._CLASS_IN, 4500, "x._ipp._tcp.local.")
+    assert not question.answered_by(other)
