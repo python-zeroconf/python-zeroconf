@@ -329,6 +329,7 @@ class QueryScheduler:
         "_port",
         "_query_heap",
         "_question_type",
+        "_ready_floor_millis",
         "_startup_queries_sent",
         "_types",
         "_zc",
@@ -357,6 +358,8 @@ class QueryScheduler:
         self._next_scheduled_for_alias: dict[str, _ScheduledPTRQuery] = {}
         self._query_heap: list[_ScheduledPTRQuery] = []
         self._next_run: asyncio.TimerHandle | None = None
+        # Earliest the next _process_ready_types may run; 0 during startup and after stop().
+        self._ready_floor_millis = 0.0
         self._clock_resolution_millis = time.get_clock_info("monotonic").resolution * 1000
         self._question_type = question_type
 
@@ -442,8 +445,21 @@ class QueryScheduler:
         if self._next_run is not None:
             self._next_run.cancel()
             self._next_run = None
+        self._ready_floor_millis = 0.0
         self._next_scheduled_for_alias.clear()
         self._query_heap.clear()
+
+    def _arm_ready_run(self) -> None:
+        """Run _process_ready_types when the heap head is due, but no sooner than the floor."""
+        if TYPE_CHECKING:
+            assert self._loop is not None
+        when_millis = self._ready_floor_millis
+        if self._query_heap:
+            head = self._query_heap[0]
+            when_millis = max(when_millis, head.when_millis)
+        if self._next_run is not None:
+            self._next_run.cancel()
+        self._next_run = self._loop.call_at(millis_to_seconds(when_millis), self._process_ready_types)
 
     def _maybe_rebuild_heap(self) -> None:
         """Drop cancelled entries from ``_query_heap`` when they dominate live ones."""
@@ -459,6 +475,8 @@ class QueryScheduler:
         """Generate a list of ready types that is due and schedule the next time."""
         if TYPE_CHECKING:
             assert self._loop is not None
+        # Zeroed while running so the rescue queries pushed below do not each re-arm the run.
+        self._ready_floor_millis = 0.0
         # This is a safety to ensure we stop sending queries if Zeroconf instance
         # is stopped without the browser being cancelled
         if self._zc.done:
@@ -472,7 +490,6 @@ class QueryScheduler:
         # which defaults to 10s
 
         ready_types: set[str] = set()
-        next_scheduled: _ScheduledPTRQuery | None = None
         end_time_millis = now_millis + self._clock_resolution_millis
         schedule_rescue: list[_ScheduledPTRQuery] = []
 
@@ -482,7 +499,6 @@ class QueryScheduler:
                 heappop(self._query_heap)
                 continue
             if query.when_millis > end_time_millis:
-                next_scheduled = query
                 break
             query = heappop(self._query_heap)
             ready_types.add(query.name)
@@ -499,14 +515,8 @@ class QueryScheduler:
         if ready_types:
             self.async_send_ready_queries(False, now_millis, ready_types)
 
-        next_time_millis = now_millis + self._min_time_between_queries_millis
-
-        if next_scheduled is not None and next_scheduled.when_millis > next_time_millis:
-            next_when_millis = next_scheduled.when_millis
-        else:
-            next_when_millis = next_time_millis
-
-        self._next_run = self._loop.call_at(millis_to_seconds(next_when_millis), self._process_ready_types)
+        self._ready_floor_millis = now_millis + self._min_time_between_queries_millis
+        self._arm_ready_run()
 
     def _process_startup_queries(self) -> None:
         if TYPE_CHECKING:
@@ -526,10 +536,8 @@ class QueryScheduler:
         # switch to a strategy of sending queries only when we
         # need to refresh records that are about to expire
         if self._startup_queries_sent >= STARTUP_QUERIES:
-            self._next_run = self._loop.call_at(
-                millis_to_seconds(now_millis + self._min_time_between_queries_millis),
-                self._process_ready_types,
-            )
+            self._ready_floor_millis = now_millis + self._min_time_between_queries_millis
+            self._arm_ready_run()
             return
 
         self._next_run = self._loop.call_later(self._startup_queries_sent**2, self._process_startup_queries)
@@ -539,6 +547,8 @@ class QueryScheduler:
         self._next_scheduled_for_alias[scheduled_query.alias] = scheduled_query
         heappush(self._query_heap, scheduled_query)
         self._maybe_rebuild_heap()
+        if self._ready_floor_millis and self._query_heap[0] is scheduled_query:
+            self._arm_ready_run()
 
     def _schedule_ptr_refresh(
         self,
