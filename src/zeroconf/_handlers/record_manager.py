@@ -181,17 +181,19 @@ class RecordManager:
             new = cache.async_add_records(address_adds, self._evicted)
             if cache.async_add_records(other_adds, self._evicted):
                 new = True
-        # Taken before the completion callbacks, which may raise or
-        # register listeners that never saw the evicted records.
+        # Taken before the completion callbacks, which may register listeners
+        # that never saw the evicted records, and delivered even if they raise.
         evicted = self._evicted
         listeners = None
         if evicted:
             self._evicted = []
             listeners = set(self.listeners)
-        if updates:
-            self.async_updates_complete(new)
-        if listeners is not None:
-            self._async_updates_evicted(now, listeners, evicted)
+        try:
+            if updates:
+                self.async_updates_complete(new)
+        finally:
+            if listeners is not None:
+                self._async_updates_evicted(now, listeners, evicted)
 
     def _async_merge_address(self, record: DNSAddress) -> DNSAddress | None:
         """Return the cached copy of the AAAA, keeping one per address and preferring a scoped one."""

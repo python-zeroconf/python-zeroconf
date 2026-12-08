@@ -823,8 +823,8 @@ def test_record_manager_goodbye_at_cap_frees_its_slot_before_additions() -> None
     assert reported.count("fill-0.local.") == 1
 
 
-def test_record_manager_does_not_carry_evictions_past_a_raising_completion() -> None:
-    """Evictions from a response whose completion callback raised are not held for later responses."""
+def test_record_manager_reports_evictions_when_a_completion_callback_raises() -> None:
+    """A raising completion callback still lets the eviction batch through, and nothing carries over."""
     zc = unittest.mock.Mock(cache=r.DNSCache())
     manager = RecordManager(zc)
 
@@ -832,16 +832,20 @@ def test_record_manager_does_not_carry_evictions_past_a_raising_completion() -> 
         def async_update_records_complete(self) -> None:
             raise RuntimeError
 
-    listener = _Raising()
-    manager.listeners.add(listener)
+    raising = _Raising()
+    listener = _CapturingListener()
+    manager.listeners.update((raising, listener))
     now = r.current_time_millis()
     _fill_to_cap(zc.cache, now)
 
     with pytest.raises(RuntimeError):
         manager.async_updates_from_response(mock_incoming_msg([_addr("trigger.local.", 0xFFFF, created=now)]))
-    manager.listeners.discard(listener)
-    late = _CapturingListener()
-    manager.listeners.add(late)
-    manager.async_updates_from_response(mock_incoming_msg([_addr("trigger.local.", 0xFFFF, created=now)]))
+    assert [[update.new.name for update in batch] for batch in listener.batches] == [
+        ["trigger.local."],
+        ["fill-0.local."],
+    ]
 
-    assert [update.new.name for batch in late.batches for update in batch] == ["trigger.local."]
+    manager.listeners.discard(raising)
+    listener.batches.clear()
+    manager.async_updates_from_response(mock_incoming_msg([_addr("trigger.local.", 0xFFFF, created=now)]))
+    assert [[update.new.name for update in batch] for batch in listener.batches] == [["trigger.local."]]
