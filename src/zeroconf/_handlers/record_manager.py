@@ -29,13 +29,14 @@ _DNSQuestion = DNSQuestion
 class RecordManager:
     """Apply incoming records to the cache and deliver the updates to listeners."""
 
-    __slots__ = ("cache", "listeners", "zc")
+    __slots__ = ("_evicted", "cache", "listeners", "zc")
 
     def __init__(self, zeroconf: Zeroconf) -> None:
         """Init the record manager."""
         self.zc = zeroconf
         self.cache = zeroconf.cache
         self.listeners: set[RecordUpdateListener] = set()
+        self._evicted: list[DNSRecord] = []
 
     def async_add_listener(
         self,
@@ -79,7 +80,7 @@ class RecordManager:
         if notify:
             self.zc.async_notify_all()
 
-    def async_updates_from_response(self, msg: DNSIncoming) -> None:
+    def async_updates_from_response(self, msg: DNSIncoming) -> None:  # noqa: PLR0915
         """Ingest a response: cache its answers and notify listeners.
 
         Runs in the event loop; not threadsafe.
@@ -142,8 +143,24 @@ class RecordManager:
         if unique_types:
             cache.async_mark_unique_records_older_than_1s_to_expire(unique_types, answers, now)
 
+        if removes and (other_adds or address_adds):
+            # A goodbye wins over a live copy of the same record in this
+            # response, in the cache and in what listeners see.
+            address_adds = [add for add in address_adds if add not in removes]
+            other_adds = [add for add in other_adds if add not in removes]
+            updates = [
+                update for update in updates if update.new not in removes or update.new.is_expired(now)
+            ]
+
         if updates:
             self.async_updates(now, updates)
+        # Removes are processed after the updates since
+        # ServiceInfo could generate an un-needed query
+        # because the data was not yet populated.
+        # They go before the adds so a goodbye frees its
+        # slot rather than an addition evicting another record.
+        if removes:
+            cache.async_remove_records(removes)
         # The cache adds must be processed AFTER we trigger
         # the updates since we compare existing data
         # with the new data and updating the cache
@@ -161,16 +178,22 @@ class RecordManager:
         # processed.
         new = False
         if other_adds or address_adds:
-            new = cache.async_add_records(address_adds)
-            if cache.async_add_records(other_adds):
+            new = cache.async_add_records(address_adds, self._evicted)
+            if cache.async_add_records(other_adds, self._evicted):
                 new = True
-        # Removes are processed last since
-        # ServiceInfo could generate an un-needed query
-        # because the data was not yet populated.
-        if removes:
-            cache.async_remove_records(removes)
-        if updates:
-            self.async_updates_complete(new)
+        # Taken before the completion callbacks, which may register listeners
+        # that never saw the evicted records, and delivered even if they raise.
+        evicted = self._evicted
+        listeners = None
+        if evicted:
+            self._evicted = []
+            listeners = set(self.listeners)
+        try:
+            if updates:
+                self.async_updates_complete(new)
+        finally:
+            if listeners is not None:
+                self._async_updates_evicted(now, listeners, evicted)
 
     def _async_merge_address(self, record: DNSAddress) -> DNSAddress | None:
         """Return the cached copy of the AAAA, keeping one per address and preferring a scoped one."""
@@ -202,3 +225,22 @@ class RecordManager:
         listener.async_update_records(self.zc, now, records)
         listener.async_update_records_complete()
         self.zc.async_notify_all()
+
+    def _async_updates_evicted(self, now: _float, listeners: set, evicted: list) -> None:
+        """Send ``evicted`` records no longer cached to ``listeners`` still registered, as their own batch."""
+        cache = self.cache
+        updates: list[RecordUpdate] = []
+        for record in evicted:
+            if TYPE_CHECKING:
+                record = cast(_UniqueRecordsType, record)
+            if cache.async_get_unique(record) is not None:
+                continue
+            # Zero the TTL so listeners that check is_expired treat the
+            # eviction as a removal.
+            record._set_created_ttl(record.created, 0)
+            updates.append(RecordUpdate(record, record))
+        listeners = listeners.intersection(self.listeners)
+        for listener in listeners:
+            listener.async_update_records(self.zc, now, updates)
+        for listener in listeners:
+            listener.async_update_records_complete()

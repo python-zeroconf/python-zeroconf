@@ -125,12 +125,17 @@ def _has_more_scope_info(
     return new_addr.scope_id is not None and existing.scope_id is None
 
 
+def _type_ends_with(type_: str, suffix: str) -> bool:
+    """Return whether ``type_`` ends with ``suffix``, ignoring case (RFC 6762 §16)."""
+    return type_.endswith(suffix) or type_.lower().endswith(suffix.lower())
+
+
 def instance_name_from_service_info(info: ServiceInfo, strict: bool = True) -> str:
     """Calculate the instance name from the ServiceInfo."""
     # This is kind of funky because of the subtype based tests
     # need to make subtypes a first class citizen
     service_name = service_type_name(info.name, strict=strict)
-    if not info.type.endswith(service_name):
+    if not _type_ends_with(info.type, service_name):
         raise BadTypeInNameException
     return info.name[: -len(service_name) - 1]
 
@@ -194,7 +199,7 @@ class ServiceInfo(RecordUpdateListener):
         # Accept both none, or one, but not both.
         if addresses is not None and parsed_addresses is not None:
             raise TypeError("addresses and parsed_addresses cannot be provided together")
-        if not type_.endswith(service_type_name(name, strict=False)):
+        if not _type_ends_with(type_, service_type_name(name, strict=False)):
             raise BadTypeInNameException
         self.interface_index = interface_index
         self.text = b""

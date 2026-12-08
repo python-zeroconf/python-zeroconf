@@ -25,7 +25,7 @@ from typing import (
     cast,
 )
 
-from .._dns import DNSPointer, DNSQuestion, DNSQuestionType
+from .._dns import DNSPointer, DNSQuestion, DNSQuestionType, DNSRecord
 from .._logger import log
 from .._protocol.outgoing import DNSOutgoing
 from .._record_update import RecordUpdate
@@ -85,8 +85,13 @@ DNSPointer_ = DNSPointer
 DNSOutgoing_ = DNSOutgoing
 RecordUpdate_ = RecordUpdate
 
+heapify = heapq.heapify
 heappop = heapq.heappop
 heappush = heapq.heappush
+
+# Cancelled entries are left in the query heap until they reach its head;
+# compact once the heap holds at least this many and cancelled ones dominate.
+_MIN_QUERY_HEAP_REBUILD = 100
 
 
 class _ScheduledPTRQuery:  # noqa: PLW1641
@@ -324,6 +329,7 @@ class QueryScheduler:
         "_port",
         "_query_heap",
         "_question_type",
+        "_ready_floor_millis",
         "_startup_queries_sent",
         "_types",
         "_zc",
@@ -352,6 +358,8 @@ class QueryScheduler:
         self._next_scheduled_for_alias: dict[str, _ScheduledPTRQuery] = {}
         self._query_heap: list[_ScheduledPTRQuery] = []
         self._next_run: asyncio.TimerHandle | None = None
+        # Earliest the next _process_ready_types may run; 0 during startup and after stop().
+        self._ready_floor_millis = 0.0
         self._clock_resolution_millis = time.get_clock_info("monotonic").resolution * 1000
         self._question_type = question_type
 
@@ -371,13 +379,14 @@ class QueryScheduler:
 
     def cancel_ptr_refresh(self, pointer: DNSPointer) -> None:
         """Cancel a query for a pointer."""
-        scheduled = self._next_scheduled_for_alias.pop(pointer.alias, None)
+        scheduled = self._next_scheduled_for_alias.pop(pointer.alias_key, None)
         if scheduled:
             scheduled.cancelled = True
+            self._maybe_rebuild_heap()
 
     def reschedule_ptr_first_refresh(self, pointer: DNSPointer) -> None:
         """Reschedule a query for a pointer."""
-        current = self._next_scheduled_for_alias.get(pointer.alias)
+        current = self._next_scheduled_for_alias.get(pointer.alias_key)
         refresh_time_millis = pointer.get_expiration_time(_EXPIRE_REFRESH_TIME_PERCENT)
         if current is not None:
             # If the expire time is within self._min_time_between_queries_millis
@@ -389,7 +398,7 @@ class QueryScheduler:
             ):
                 return
             current.cancelled = True
-            del self._next_scheduled_for_alias[pointer.alias]
+            del self._next_scheduled_for_alias[pointer.alias_key]
         expire_time_millis = pointer.get_expiration_time(100)
         self._schedule_ptr_refresh(pointer, expire_time_millis, refresh_time_millis)
 
@@ -436,13 +445,38 @@ class QueryScheduler:
         if self._next_run is not None:
             self._next_run.cancel()
             self._next_run = None
+        self._ready_floor_millis = 0.0
         self._next_scheduled_for_alias.clear()
         self._query_heap.clear()
+
+    def _arm_ready_run(self) -> None:
+        """Run _process_ready_types when the heap head is due, but no sooner than the floor."""
+        if TYPE_CHECKING:
+            assert self._loop is not None
+        when_millis = self._ready_floor_millis
+        if self._query_heap:
+            head = self._query_heap[0]
+            when_millis = max(when_millis, head.when_millis)
+        if self._next_run is not None:
+            self._next_run.cancel()
+        self._next_run = self._loop.call_at(millis_to_seconds(when_millis), self._process_ready_types)
+
+    def _maybe_rebuild_heap(self) -> None:
+        """Drop cancelled entries from ``_query_heap`` when they dominate live ones."""
+        query_heap_len = len(self._query_heap)
+        if (
+            query_heap_len > _MIN_QUERY_HEAP_REBUILD
+            and query_heap_len > len(self._next_scheduled_for_alias) * 2
+        ):
+            self._query_heap = [query for query in self._query_heap if not query.cancelled]
+            heapify(self._query_heap)
 
     def _process_ready_types(self) -> None:
         """Generate a list of ready types that is due and schedule the next time."""
         if TYPE_CHECKING:
             assert self._loop is not None
+        # Zeroed while running so the rescue queries pushed below do not each re-arm the run.
+        self._ready_floor_millis = 0.0
         # This is a safety to ensure we stop sending queries if Zeroconf instance
         # is stopped without the browser being cancelled
         if self._zc.done:
@@ -456,7 +490,6 @@ class QueryScheduler:
         # which defaults to 10s
 
         ready_types: set[str] = set()
-        next_scheduled: _ScheduledPTRQuery | None = None
         end_time_millis = now_millis + self._clock_resolution_millis
         schedule_rescue: list[_ScheduledPTRQuery] = []
 
@@ -466,7 +499,6 @@ class QueryScheduler:
                 heappop(self._query_heap)
                 continue
             if query.when_millis > end_time_millis:
-                next_scheduled = query
                 break
             query = heappop(self._query_heap)
             ready_types.add(query.name)
@@ -483,14 +515,8 @@ class QueryScheduler:
         if ready_types:
             self.async_send_ready_queries(False, now_millis, ready_types)
 
-        next_time_millis = now_millis + self._min_time_between_queries_millis
-
-        if next_scheduled is not None and next_scheduled.when_millis > next_time_millis:
-            next_when_millis = next_scheduled.when_millis
-        else:
-            next_when_millis = next_time_millis
-
-        self._next_run = self._loop.call_at(millis_to_seconds(next_when_millis), self._process_ready_types)
+        self._ready_floor_millis = now_millis + self._min_time_between_queries_millis
+        self._arm_ready_run()
 
     def _process_startup_queries(self) -> None:
         if TYPE_CHECKING:
@@ -510,10 +536,8 @@ class QueryScheduler:
         # switch to a strategy of sending queries only when we
         # need to refresh records that are about to expire
         if self._startup_queries_sent >= STARTUP_QUERIES:
-            self._next_run = self._loop.call_at(
-                millis_to_seconds(now_millis + self._min_time_between_queries_millis),
-                self._process_ready_types,
-            )
+            self._ready_floor_millis = now_millis + self._min_time_between_queries_millis
+            self._arm_ready_run()
             return
 
         self._next_run = self._loop.call_later(self._startup_queries_sent**2, self._process_startup_queries)
@@ -522,6 +546,9 @@ class QueryScheduler:
         """Schedule a query for a pointer."""
         self._next_scheduled_for_alias[scheduled_query.alias] = scheduled_query
         heappush(self._query_heap, scheduled_query)
+        self._maybe_rebuild_heap()
+        if self._ready_floor_millis and self._query_heap[0] is scheduled_query:
+            self._arm_ready_run()
 
     def _schedule_ptr_refresh(
         self,
@@ -531,7 +558,7 @@ class QueryScheduler:
     ) -> None:
         """Schedule a query for a pointer."""
         scheduled_ptr_query = _ScheduledPTRQuery(
-            pointer.alias, pointer.name, pointer.ttl, expire_time_millis, refresh_time_millis
+            pointer.alias_key, pointer.name, pointer.ttl, expire_time_millis, refresh_time_millis
         )
         self._schedule_ptr_query(scheduled_ptr_query)
 
@@ -545,6 +572,9 @@ class _ServiceBrowserBase(RecordUpdateListener):
         "_pending_handlers",
         "_query_sender_task",
         "_service_state_changed",
+        "_subtype_removals",
+        "_type_keys",
+        "_types_by_key",
         "done",
         "query_scheduler",
         "types",
@@ -573,6 +603,13 @@ class _ServiceBrowserBase(RecordUpdateListener):
         for check_type_ in self.types:
             # Will generate BadTypeInNameException on a bad name
             service_type_name(check_type_, strict=False)
+        # DNS names compare case-insensitively (RFC 6762 §16); callbacks keep the caller's
+        # spelling, mapped only for types that are not already lowercase.
+        self._type_keys: set[str] = {type_.lower() for type_ in self.types}
+        self._types_by_key: dict[str, str] = {
+            type_.lower(): type_ for type_ in self.types if type_ != type_.lower()
+        }
+        self._subtype_removals: list[tuple[str, str, DNSPointer]] = []
         self.zc = zc
         self._cache = zc.cache
         assert zc.loop is not None
@@ -606,6 +643,9 @@ class _ServiceBrowserBase(RecordUpdateListener):
 
     def async_update_records(self, zc: Zeroconf, now: float_, records: list[RecordUpdate_]) -> None:
         """Handle record updates for the browsed types inside the event loop."""
+        # Resolve any removals a subclass's async_update_records_complete left behind.
+        if self._subtype_removals:
+            self._async_resolve_subtype_removals()
         for record_update in records:
             record = record_update.new
             old_record = record_update.old
@@ -620,30 +660,43 @@ class _ServiceBrowserBase(RecordUpdateListener):
                 if TYPE_CHECKING:
                     record = cast(DNSPointer, record)
                 pointer = record
-                for type_ in self.types.intersection(cached_possible_types(pointer.name)):
+                type_keys = self._type_keys.intersection(cached_possible_types(pointer.key))
+                if not type_keys:
+                    continue
+                # The scheduler holds one refresh per alias, so it is updated once per PTR.
+                if old_record is not None and not pointer.is_expired(now):
+                    self.query_scheduler.reschedule_ptr_first_refresh(pointer)
+                    continue
+                for type_key in type_keys:
+                    type_ = self._browsed_type(type_key)
                     if old_record is None:
                         self._enqueue_callback(SERVICE_STATE_CHANGE_ADDED, type_, pointer.alias)
-                        self.query_scheduler.reschedule_ptr_first_refresh(pointer)
-                    elif pointer.is_expired(now):
-                        self._enqueue_callback(SERVICE_STATE_CHANGE_REMOVED, type_, pointer.alias)
-                        self.query_scheduler.cancel_ptr_refresh(pointer)
+                    elif type_key != pointer.key:
+                        # A subtype PTR went away; whether the base PTR survives is only
+                        # known once the cache has applied the rest of this response.
+                        self._subtype_removals.append((type_key, type_, pointer))
                     else:
-                        self.query_scheduler.reschedule_ptr_first_refresh(pointer)
+                        self._enqueue_callback(SERVICE_STATE_CHANGE_REMOVED, type_, pointer.alias)
+                if old_record is None:
+                    self.query_scheduler.reschedule_ptr_first_refresh(pointer)
+                else:
+                    # A deferred subtype removal reschedules from the base PTR if that survives.
+                    self.query_scheduler.cancel_ptr_refresh(pointer)
                 continue
 
-            # If its expired or already exists in the cache it cannot be updated.
-            if old_record is not None or record.is_expired(now):
+            # Skip records already live in the cache; reviving one that a cache flush
+            # expired but cleanup has not purged yet (RFC 6762 §10.2) is an update.
+            if (old_record is not None and not old_record.is_expired(now)) or record.is_expired(now):
                 continue
 
             if record_type in _ADDRESS_RECORD_TYPES:
                 cache = self._cache
-                names = {service.name for service in cache.async_entries_with_server(record.name)}
                 # Iterate through the DNSCache and callback any services that use this address
-                for type_, name in self._names_matching_types(names):
+                for type_, name in self._names_matching_types(cache.async_entries_with_server(record.name)):
                     self._enqueue_callback(SERVICE_STATE_CHANGE_UPDATED, type_, name)
                 continue
 
-            for type_, name in self._names_matching_types((record.name,)):
+            for type_, name in self._names_matching_types((record,)):
                 self._enqueue_callback(SERVICE_STATE_CHANGE_UPDATED, type_, name)
 
     def async_update_records_complete(self) -> None:
@@ -655,9 +708,14 @@ class _ServiceBrowserBase(RecordUpdateListener):
 
         This method is expected to be overridden by subclasses.
         """
-        for pending in self._pending_handlers.items():
-            self._fire_service_state_changed_event(pending)
-        self._pending_handlers.clear()
+        if self._subtype_removals:
+            self._async_resolve_subtype_removals()
+        pending_handlers = self._pending_handlers
+        if pending_handlers:
+            # Removed as they fire so a raising handler neither refires nor drops events.
+            for pending in list(pending_handlers.items()):
+                del pending_handlers[pending[0]]
+                self._fire_service_state_changed_event(pending)
 
     @property
     def service_state_changed(self) -> SignalRegistrationInterface:
@@ -671,6 +729,23 @@ class _ServiceBrowserBase(RecordUpdateListener):
         assert self._query_sender_task is not None, "Attempted to cancel a browser that was not started"
         self._query_sender_task.cancel()
         self._query_sender_task = None
+
+    def _async_resolve_subtype_removals(self) -> None:
+        """Keep services whose base PTR is still cached after a subtype PTR went away; remove the rest."""
+        removals = self._subtype_removals
+        self._subtype_removals = []
+        now = current_time_millis()
+        for type_key, type_, pointer in removals:
+            base = self._cache.async_get_unique(DNSPointer(type_key, _TYPE_PTR, _CLASS_IN, 0, pointer.alias))
+            if base is not None and not base.is_expired(now):
+                if TYPE_CHECKING:
+                    base = cast(DNSPointer, base)
+                # Replace: rescheduling within the churn window would keep querying the subtype name.
+                self.query_scheduler.cancel_ptr_refresh(pointer)
+                self.query_scheduler.reschedule_ptr_first_refresh(base)
+                continue
+            self._enqueue_callback(SERVICE_STATE_CHANGE_REMOVED, type_, pointer.alias)
+            self.query_scheduler.cancel_ptr_refresh(pointer)
 
     def _async_start(self) -> None:
         """Generate the next time and setup listeners.
@@ -687,6 +762,12 @@ class _ServiceBrowserBase(RecordUpdateListener):
         if not self.zc.started:
             await self.zc.async_wait_for_start()
         self.query_scheduler.start(self._loop)
+
+    def _browsed_type(self, type_key: str) -> str:
+        """Return the browsed type for a lowercased type key, in the caller's spelling."""
+        if self._types_by_key:
+            return self._types_by_key.get(type_key, type_key)
+        return type_key
 
     def _enqueue_callback(
         self,
@@ -724,10 +805,13 @@ class _ServiceBrowserBase(RecordUpdateListener):
             state_change=state_change,
         )
 
-    def _names_matching_types(self, names: Iterable[str]) -> list[tuple[str, str]]:
-        """Return the type and name for records matching the types we are browsing."""
+    def _names_matching_types(self, records: Iterable[DNSRecord]) -> list[tuple[str, str]]:
+        """Return the browsed type and name for records under a browsed type."""
         return [
-            (type_, name) for name in names for type_ in self.types.intersection(cached_possible_types(name))
+            (self._browsed_type(type_key), record.name)
+            for record in records
+            for type_key in cached_possible_types(record.key)
+            if type_key in self._type_keys
         ]
 
 
@@ -782,6 +866,8 @@ class ServiceBrowser(_ServiceBrowserBase, threading.Thread):
 
         This method will be run in the event loop.
         """
+        if self._subtype_removals:
+            self._async_resolve_subtype_removals()
         for pending in self._pending_handlers.items():
             self.queue.put(pending)
         self._pending_handlers.clear()

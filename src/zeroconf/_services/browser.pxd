@@ -26,7 +26,9 @@ cdef object QU_QUESTION
 
 cdef object _FLAGS_QR_QUERY
 
-cdef object heappop, heappush
+cdef object heapify, heappop, heappush
+
+cdef Py_ssize_t _MIN_QUERY_HEAP_REBUILD
 
 cdef class _ScheduledPTRQuery:
 
@@ -74,12 +76,19 @@ cdef class QueryScheduler:
     cdef public dict _next_scheduled_for_alias
     cdef public list _query_heap
     cdef object _next_run
+    cdef double _ready_floor_millis
     cdef double _clock_resolution_millis
     cdef object _question_type
 
     cdef void _schedule_ptr_refresh(self, DNSPointer pointer, double expire_time_millis, double refresh_time_millis)
 
     cdef void _schedule_ptr_query(self, _ScheduledPTRQuery scheduled_query)
+
+    @cython.locals(when_millis=double, head=_ScheduledPTRQuery)
+    cdef void _arm_ready_run(self)
+
+    @cython.locals(query_heap_len=Py_ssize_t, query=_ScheduledPTRQuery)
+    cdef void _maybe_rebuild_heap(self)
 
     @cython.locals(scheduled=_ScheduledPTRQuery)
     cpdef void cancel_ptr_refresh(self, DNSPointer pointer)
@@ -101,6 +110,9 @@ cdef class QueryScheduler:
 cdef class _ServiceBrowserBase(RecordUpdateListener):
 
     cdef public cython.set types
+    cdef dict _types_by_key
+    cdef set _type_keys
+    cdef readonly list _subtype_removals
     cdef public object zc
     cdef DNSCache _cache
     cdef object _loop
@@ -110,13 +122,20 @@ cdef class _ServiceBrowserBase(RecordUpdateListener):
     cdef public bint done
     cdef public object _query_sender_task
 
+    @cython.locals(removals=list, base=DNSPointer, pointer=DNSPointer, now=double)
+    cpdef void _async_resolve_subtype_removals(self)
+
+    cdef inline str _browsed_type(self, str type_key)
+
     cpdef void _enqueue_callback(self, object state_change, object type_, object name)
 
-    @cython.locals(record_update=RecordUpdate, record=DNSRecord, cache=DNSCache, service=DNSRecord, pointer=DNSPointer)
+    @cython.locals(record_update=RecordUpdate, record=DNSRecord, old_record=DNSRecord, cache=DNSCache, service=DNSRecord, pointer=DNSPointer, type_keys=set)
     cpdef void async_update_records(self, object zc, double now, cython.list records)
 
-    cpdef cython.list _names_matching_types(self, object types)
+    @cython.locals(record=DNSRecord)
+    cdef cython.list _names_matching_types(self, object records)
 
     cpdef _fire_service_state_changed_event(self, cython.tuple event)
 
+    @cython.locals(pending_handlers=dict, pending=tuple)
     cpdef void async_update_records_complete(self)
