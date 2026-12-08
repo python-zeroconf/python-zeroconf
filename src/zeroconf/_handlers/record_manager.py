@@ -220,6 +220,6 @@ class RecordManager:
             # eviction as a removal.
             record._set_created_ttl(record.created, 0)
             updates.append(RecordUpdate(record, record))
-        if updates:
-            self.async_updates(now, updates)
-            self.async_updates_complete(False)
+        # Never empty: the last record evicted by a response is not re-added after it.
+        self.async_updates(now, updates)
+        self.async_updates_complete(False)
