@@ -1193,3 +1193,18 @@ async def test_update_with_uppercase_names(run_isolated):
         ("add", "_http._tcp.local.", "ShellyPro4PM-94B97EC07650._http._tcp.local."),
         ("update", "_http._tcp.local.", "ShellyPro4PM-94B97EC07650._http._tcp.local."),
     ]
+
+
+@pytest.mark.asyncio
+async def test_async_check_service_detects_conflict_differing_in_case(
+    aiozc: AsyncZeroconf, quick_timing: None
+) -> None:
+    """A peer's PTR whose instance name differs only in case is a name conflict."""
+    type_ = "_test-case-type._tcp.local."
+    zc = aiozc.zeroconf
+    zc.cache.async_add_records(
+        [DNSPointer(type_, const._TYPE_PTR, const._CLASS_IN, const._DNS_OTHER_TTL, f"XxxYyy.{type_}")]
+    )
+    info = make_service_info(type_, f"xxxyyy.{type_}", properties={"path": "/"})
+    with pytest.raises(NonUniqueNameException):
+        await zc.async_check_service(info, allow_name_change=False)

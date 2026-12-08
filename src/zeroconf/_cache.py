@@ -183,12 +183,14 @@ class DNSCache:
             self._async_remove(entry)
 
     def current_entry_with_name_and_alias(self, name: str, alias: str) -> DNSRecord | None:
+        """Return the newest live PTR for ``name`` pointing at ``alias``, ignoring case (RFC 6762 §16)."""
         now = current_time_millis()
+        alias_key = alias.lower()
         for record in reversed(self.entries_with_name(name)):
             if (
                 record.type == _TYPE_PTR
                 and not record.is_expired(now)
-                and cast(DNSPointer, record).alias == alias
+                and cast(DNSPointer, record).alias_key == alias_key
             ):
                 return record
         return None
