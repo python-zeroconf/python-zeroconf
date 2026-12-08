@@ -864,6 +864,42 @@ def test_nsec_bitmap_truncated_window_header_rejected():
     assert not any(isinstance(a, r.DNSNsec) for a in answers)
 
 
+def test_nsec_bitmap_repeated_window_rejected() -> None:
+    """Reject an NSEC bitmap that repeats window 0."""
+    packet = (
+        _response_header(2) + b"\x04test\x05local\x00"
+        b"\x00\x2f\x80\x01"
+        b"\x00\x00\x11\x94"
+        b"\x00\x08"
+        b"\xc0\x0c"
+        b"\x00\x01\x80"
+        b"\x00\x01\x40"
+        b"\xc0\x0c"
+        b"\x00\x0c\x00\x01"
+        b"\x00\x00\x11\x94"
+        b"\x00\x02"
+        b"\xc0\x0c"
+    )
+    parsed = r.DNSIncoming(packet)
+    answers = parsed.answers()
+    ptrs = [a for a in answers if isinstance(a, r.DNSPointer)]
+    assert len(ptrs) == 1
+    assert not any(isinstance(a, r.DNSNsec) for a in answers)
+
+
+def test_nsec_bitmap_windows_above_zero_ignored() -> None:
+    """Window blocks above 0 are skipped, so a maximum-size bitmap decodes to at most 256 types."""
+    rdata = b"\xc0\x0c" + b"".join(bytes((window, 32)) + b"\xff" * 32 for window in range(200))
+    packet = (
+        _response_header(1) + b"\x04test\x05local\x00"
+        b"\x00\x2f\x80\x01"
+        b"\x00\x00\x11\x94" + len(rdata).to_bytes(2, "big") + rdata
+    )
+    parsed = r.DNSIncoming(packet)
+    nsec_record = cast(r.DNSNsec, parsed.answers()[0])
+    assert nsec_record.rdtypes == list(range(256))
+
+
 def test_txt_rdlength_overruns_packet_rejected():
     """A TXT record with rdlength past the buffer must not enter the cache.
 

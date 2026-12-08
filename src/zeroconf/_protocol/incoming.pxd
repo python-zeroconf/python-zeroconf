@@ -140,7 +140,8 @@ cdef class DNSIncoming:
         i="unsigned int",
         bitmap_length="unsigned int",
         bitmap_end="unsigned int",
-        window_base="unsigned int",
+        window="unsigned int",
+        next_window="unsigned int",
         bit_base="unsigned int",
         buf="const unsigned char *",
     )

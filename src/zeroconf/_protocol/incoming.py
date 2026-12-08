@@ -292,6 +292,7 @@ class DNSIncoming:
                 f"NSEC record end {end} overruns packet of {self._data_len} bytes from {self.source}"
             )
         buf = self._buf
+        next_window = 0
         while self.offset < end:
             offset = self.offset
             offset_plus_one = offset + 1
@@ -312,16 +313,25 @@ class DNSIncoming:
                     f"NSEC bitmap length {bitmap_length} invalid or overruns record end "
                     f"at offset {offset} from {self.source}"
                 )
-            window_base = buf[offset] * 256
+            # RFC 4034 §4.1.2: windows appear once each, in increasing order.
+            window = buf[offset]
+            if window < next_window:
+                raise IncomingDecodeError(
+                    f"NSEC bitmap window {window} out of order at offset {offset} from {self.source}"
+                )
+            next_window = window + 1
+            self.offset = bitmap_end
+            # RFC 6762 §6.1: mDNS NSEC only uses window 0 (types 0-255).
+            if window != 0:
+                continue
             for i in range(bitmap_length):
                 byte = buf[offset_plus_two + i]
                 if byte == 0:
                     continue
-                bit_base = window_base + i * 8
+                bit_base = i * 8
                 for bit in range(8):
                     if byte & (0x80 >> bit):
                         rdtypes.append(bit_base + bit)
-            self.offset = bitmap_end
         return rdtypes
 
     def _read_character_string(self) -> str:
