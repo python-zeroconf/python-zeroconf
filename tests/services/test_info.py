@@ -3041,3 +3041,11 @@ async def test_aaaa_known_answer_sent_once_per_address() -> None:
     for out in sent:
         assert [record.type for record, _ in out.answers].count(const._TYPE_AAAA) == 1
     await aiozc.async_close()
+
+
+def test_service_info_accepts_type_and_name_differing_in_case() -> None:
+    """A name whose service type differs from ``type_`` only in case is accepted."""
+    service_info = ServiceInfo("_Http._tcp.local.", "x._http._tcp.local.")
+    assert info.instance_name_from_service_info(service_info) == "x"
+    with pytest.raises(r.BadTypeInNameException):
+        ServiceInfo("_ipp._tcp.local.", "x._http._tcp.local.")

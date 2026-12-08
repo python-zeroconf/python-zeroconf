@@ -1724,3 +1724,567 @@ def test_service_browser_aaaa_scope_variant_does_not_trigger_update(zc: Zeroconf
         assert updates == [registration_name]
     finally:
         browser.cancel()
+
+
+async def _start_browser(
+    aiozc: AsyncZeroconf, type_: str | list[str]
+) -> tuple[Zeroconf, AsyncServiceBrowser, list[tuple[str, str, ServiceStateChange]]]:
+    """Start a browser for one or more types that records (service_type, name, state_change) events."""
+    zc = aiozc.zeroconf
+    await zc.async_wait_for_start()
+    events: list[tuple[str, str, ServiceStateChange]] = []
+
+    def on_change(zeroconf, service_type, name, state_change):
+        events.append((service_type, name, state_change))
+
+    return zc, AsyncServiceBrowser(zc, type_, handlers=[on_change]), events
+
+
+def _flood_ptrs(zc: Zeroconf, type_: str, count: int) -> None:
+    """Feed ``count`` distinct long-lived PTRs for ``type_`` through the record manager."""
+    out = r.DNSOutgoing(const._FLAGS_QR_RESPONSE)
+    for i in range(count):
+        out.add_answer_at_time(
+            r.DNSPointer(type_, const._TYPE_PTR, const._CLASS_IN, 2_000_000_000, f"i{i:06d}.{type_}"), 0
+        )
+    for packet in out.packets():
+        zc.record_manager.async_updates_from_response(r.DNSIncoming(packet))
+
+
+@pytest.mark.asyncio
+async def test_browser_cancels_refresh_for_records_evicted_by_cache_cap(aiozc: AsyncZeroconf) -> None:
+    """PTRs evicted by the cache size cap are reported removed and leave the query scheduler."""
+    type_ = "_http._tcp.local."
+    zc, browser, events = await _start_browser(aiozc, type_)
+    overflow = 100
+    _flood_ptrs(zc, type_, const._MAX_CACHE_RECORDS + overflow)
+    await asyncio.sleep(0)
+
+    scheduler = browser.query_scheduler
+    assert len(scheduler._next_scheduled_for_alias) <= const._MAX_CACHE_RECORDS
+    assert f"i000000.{type_}" not in scheduler._next_scheduled_for_alias
+    assert sum(state is ServiceStateChange.Removed for _, _, state in events) >= overflow
+    await browser.async_cancel()
+
+
+@pytest.mark.asyncio
+async def test_query_scheduler_heap_drops_cancelled_entries(aiozc: AsyncZeroconf) -> None:
+    """Rescheduling one alias many times keeps the query heap bounded."""
+    zc = aiozc.zeroconf
+    await zc.async_wait_for_start()
+    type_ = "_http._tcp.local."
+    scheduler = _http_scheduler(zc)
+    now = current_time_millis()
+    for i in range(1000):
+        pointer = r.DNSPointer(
+            type_, const._TYPE_PTR, const._CLASS_IN, 2000 + i * 14, f"x.{type_}", created=now
+        )
+        scheduler.reschedule_ptr_first_refresh(pointer)
+        if i % 2:
+            scheduler.cancel_ptr_refresh(pointer)
+
+    assert len(scheduler._query_heap) < 300
+    live = [query for query in scheduler._query_heap if not query.cancelled]
+    assert live == list(scheduler._next_scheduled_for_alias.values())
+
+
+@pytest.mark.asyncio
+async def test_query_scheduler_heap_compacts_on_cancel(aiozc: AsyncZeroconf) -> None:
+    """Cancelling many refreshes compacts the query heap without a later push."""
+    zc = aiozc.zeroconf
+    await zc.async_wait_for_start()
+    type_ = "_http._tcp.local."
+    scheduler = _http_scheduler(zc)
+    pointers = [
+        r.DNSPointer(type_, const._TYPE_PTR, const._CLASS_IN, 4500, f"x{i}.{type_}") for i in range(1000)
+    ]
+    for pointer in pointers:
+        scheduler.reschedule_ptr_first_refresh(pointer)
+    for pointer in pointers:
+        scheduler.cancel_ptr_refresh(pointer)
+
+    assert len(scheduler._query_heap) <= 100
+    assert scheduler._next_scheduled_for_alias == {}
+
+
+@pytest.mark.asyncio
+async def test_browser_reports_removed_for_ptr_added_and_evicted_in_one_response(
+    aiozc: AsyncZeroconf,
+) -> None:
+    """A PTR added and evicted by the same response ends with a Removed event."""
+    type_ = "_http._tcp.local."
+    zc, browser, events = await _start_browser(aiozc, type_)
+    _flood_ptrs(zc, "_other._tcp.local.", const._MAX_CACHE_RECORDS)
+    zc.record_manager.async_updates_from_response(
+        mock_incoming_msg(
+            [
+                r.DNSPointer(type_, const._TYPE_PTR, const._CLASS_IN, 1200, f"a.{type_}"),
+                r.DNSPointer(type_, const._TYPE_PTR, const._CLASS_IN, 1300, f"b.{type_}"),
+            ]
+        )
+    )
+    await asyncio.sleep(0)
+
+    assert [state for _, name, state in events if name == f"a.{type_}"][-1] is ServiceStateChange.Removed
+    assert f"a.{type_}" not in browser.query_scheduler._next_scheduled_for_alias
+    await browser.async_cancel()
+
+
+@pytest.mark.asyncio
+async def test_query_scheduler_keys_aliases_case_insensitively(aiozc: AsyncZeroconf) -> None:
+    """Case variants of one PTR alias share a single scheduler entry."""
+    zc = aiozc.zeroconf
+    await zc.async_wait_for_start()
+    type_ = "_http._tcp.local."
+    scheduler = _http_scheduler(zc)
+    now = current_time_millis()
+    for i, alias in enumerate((f"x.{type_}", f"X.{type_}", f"x.{type_.upper()}")):
+        scheduler.reschedule_ptr_first_refresh(
+            r.DNSPointer(type_, const._TYPE_PTR, const._CLASS_IN, 2000 + i * 100, alias, created=now)
+        )
+    assert len(scheduler._next_scheduled_for_alias) == 1
+
+    scheduler.cancel_ptr_refresh(r.DNSPointer(type_, const._TYPE_PTR, const._CLASS_IN, 0, f"X.{type_}"))
+    assert scheduler._next_scheduled_for_alias == {}
+
+
+@pytest.mark.asyncio
+async def test_browser_matches_ptr_owner_names_case_insensitively(aiozc: AsyncZeroconf) -> None:
+    """A PTR whose owner name differs only in case is matched, removed and unscheduled."""
+    type_ = "_http._tcp.local."
+    alias = f"x.{type_}"
+    zc, browser, events = await _start_browser(aiozc, type_)
+    upper = "_HTTP._TCP.local."
+    zc.record_manager.async_updates_from_response(
+        mock_incoming_msg([r.DNSPointer(upper, const._TYPE_PTR, const._CLASS_IN, 4500, alias)])
+    )
+    await asyncio.sleep(0)
+    assert events == [(type_, alias, ServiceStateChange.Added)]
+    assert alias in browser.query_scheduler._next_scheduled_for_alias
+
+    zc.record_manager.async_updates_from_response(
+        mock_incoming_msg([r.DNSPointer(upper, const._TYPE_PTR, const._CLASS_IN, 0, alias)])
+    )
+    await asyncio.sleep(0)
+    assert events[-1] == (type_, alias, ServiceStateChange.Removed)
+    assert browser.query_scheduler._next_scheduled_for_alias == {}
+    await browser.async_cancel()
+
+
+@pytest.mark.asyncio
+async def test_browser_keeps_service_when_only_subtype_ptr_goes_away(aiozc: AsyncZeroconf) -> None:
+    """Removing a subtype PTR keeps the service while its base PTR is still cached."""
+    type_ = "_http._tcp.local."
+    subtype = f"_printer._sub.{type_}"
+    alias = f"x.{type_}"
+    zc, browser, events = await _start_browser(aiozc, type_)
+    zc.record_manager.async_updates_from_response(
+        mock_incoming_msg(
+            [
+                r.DNSPointer(type_, const._TYPE_PTR, const._CLASS_IN, 4500, alias),
+                r.DNSPointer(subtype, const._TYPE_PTR, const._CLASS_IN, 4500, alias),
+            ]
+        )
+    )
+    zc.record_manager.async_updates_from_response(
+        mock_incoming_msg([r.DNSPointer(subtype, const._TYPE_PTR, const._CLASS_IN, 0, alias)])
+    )
+    await asyncio.sleep(0)
+    assert (type_, alias, ServiceStateChange.Removed) not in events
+    assert alias in browser.query_scheduler._next_scheduled_for_alias
+
+    zc.record_manager.async_updates_from_response(
+        mock_incoming_msg([r.DNSPointer(type_, const._TYPE_PTR, const._CLASS_IN, 0, alias)])
+    )
+    await asyncio.sleep(0)
+    assert events[-1] == (type_, alias, ServiceStateChange.Removed)
+    assert browser.query_scheduler._next_scheduled_for_alias == {}
+    await browser.async_cancel()
+
+
+@pytest.mark.asyncio
+async def test_browser_callbacks_keep_mixed_case_type_spelling(aiozc: AsyncZeroconf) -> None:
+    """A browser created with a mixed-case type reports events under that spelling."""
+    type_ = "_Http._tcp.local."
+    alias = "x._http._tcp.local."
+    zc, browser, events = await _start_browser(aiozc, type_)
+    zc.record_manager.async_updates_from_response(
+        mock_incoming_msg([r.DNSPointer("_http._tcp.local.", const._TYPE_PTR, const._CLASS_IN, 4500, alias)])
+    )
+    await asyncio.sleep(0)
+    assert events == [(type_, alias, ServiceStateChange.Added)]
+    await browser.async_cancel()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("subtype_first", [False, True])
+async def test_browser_base_and_subtype_goodbyes_in_one_response_cancel_refresh(
+    aiozc: AsyncZeroconf, subtype_first: bool
+) -> None:
+    """Goodbyes for a base PTR and its subtype PTR in one response leave no refresh scheduled."""
+    type_ = "_http._tcp.local."
+    subtype = f"_printer._sub.{type_}"
+    alias = f"x.{type_}"
+    zc, browser, events = await _start_browser(aiozc, type_)
+    zc.record_manager.async_updates_from_response(
+        mock_incoming_msg(
+            [
+                r.DNSPointer(type_, const._TYPE_PTR, const._CLASS_IN, 4500, alias),
+                r.DNSPointer(subtype, const._TYPE_PTR, const._CLASS_IN, 4500, alias),
+            ]
+        )
+    )
+    goodbyes = [
+        r.DNSPointer(type_, const._TYPE_PTR, const._CLASS_IN, 0, alias),
+        r.DNSPointer(subtype, const._TYPE_PTR, const._CLASS_IN, 0, alias),
+    ]
+    if subtype_first:
+        goodbyes.reverse()
+    zc.record_manager.async_updates_from_response(mock_incoming_msg(goodbyes))
+    await asyncio.sleep(0)
+    assert events[-1] == (type_, alias, ServiceStateChange.Removed)
+    assert browser.query_scheduler._next_scheduled_for_alias == {}
+    await browser.async_cancel()
+
+
+@pytest.mark.asyncio
+async def test_browser_moves_subtype_refresh_onto_surviving_base_ptr(aiozc: AsyncZeroconf) -> None:
+    """A refresh scheduled from a removed subtype PTR moves onto the still-cached base PTR."""
+    type_ = "_http._tcp.local."
+    subtype = f"_printer._sub.{type_}"
+    alias = f"x.{type_}"
+    zc, browser, _ = await _start_browser(aiozc, type_)
+    zc.record_manager.async_updates_from_response(
+        mock_incoming_msg([r.DNSPointer(type_, const._TYPE_PTR, const._CLASS_IN, 4500, alias)])
+    )
+    zc.record_manager.async_updates_from_response(
+        mock_incoming_msg([r.DNSPointer(subtype, const._TYPE_PTR, const._CLASS_IN, 9000, alias)])
+    )
+    assert browser.query_scheduler._next_scheduled_for_alias[alias].name == subtype
+
+    zc.record_manager.async_updates_from_response(
+        mock_incoming_msg([r.DNSPointer(subtype, const._TYPE_PTR, const._CLASS_IN, 0, alias)])
+    )
+    assert browser.query_scheduler._next_scheduled_for_alias[alias].name == type_
+    await browser.async_cancel()
+
+
+@pytest.mark.asyncio
+async def test_browser_watching_type_and_subtype_keeps_base_refresh(aiozc: AsyncZeroconf) -> None:
+    """Removing a subtype PTR reports Removed for the subtype only and keeps the base refresh."""
+    type_ = "_http._tcp.local."
+    subtype = f"_printer._sub.{type_}"
+    alias = f"x.{type_}"
+    zc, browser, events = await _start_browser(aiozc, [type_, subtype])
+    zc.record_manager.async_updates_from_response(
+        mock_incoming_msg(
+            [
+                r.DNSPointer(type_, const._TYPE_PTR, const._CLASS_IN, 4500, alias),
+                r.DNSPointer(subtype, const._TYPE_PTR, const._CLASS_IN, 4500, alias),
+            ]
+        )
+    )
+    zc.record_manager.async_updates_from_response(
+        mock_incoming_msg([r.DNSPointer(subtype, const._TYPE_PTR, const._CLASS_IN, 0, alias)])
+    )
+    await asyncio.sleep(0)
+    assert (subtype, alias, ServiceStateChange.Removed) in events
+    assert (type_, alias, ServiceStateChange.Removed) not in events
+    assert browser.query_scheduler._next_scheduled_for_alias[alias].name == type_
+    await browser.async_cancel()
+
+
+@pytest.mark.asyncio
+async def test_browser_restores_base_refresh_when_subtype_expires(aiozc: AsyncZeroconf) -> None:
+    """A subtype PTR expiring after its refresh ran out schedules a refresh for the cached base PTR."""
+    type_ = "_http._tcp.local."
+    subtype = f"_printer._sub.{type_}"
+    alias = f"x.{type_}"
+    zc, browser, events = await _start_browser(aiozc, type_)
+    zc.record_manager.async_updates_from_response(
+        mock_incoming_msg(
+            [
+                r.DNSPointer(type_, const._TYPE_PTR, const._CLASS_IN, 4500, alias),
+                r.DNSPointer(subtype, const._TYPE_PTR, const._CLASS_IN, 4500, alias),
+            ]
+        )
+    )
+    browser.query_scheduler.cancel_ptr_refresh(
+        r.DNSPointer(subtype, const._TYPE_PTR, const._CLASS_IN, 0, alias)
+    )
+    zc.record_manager.async_updates_from_response(
+        mock_incoming_msg([r.DNSPointer(subtype, const._TYPE_PTR, const._CLASS_IN, 0, alias)])
+    )
+    await asyncio.sleep(0)
+    assert (type_, alias, ServiceStateChange.Removed) not in events
+    assert browser.query_scheduler._next_scheduled_for_alias[alias].name == type_
+    await browser.async_cancel()
+
+
+@pytest.mark.asyncio
+async def test_browser_base_added_with_subtype_goodbye_keeps_refresh(aiozc: AsyncZeroconf) -> None:
+    """A response adding the base PTR and saying goodbye to the subtype PTR keeps the base refreshed."""
+    type_ = "_http._tcp.local."
+    subtype = f"_printer._sub.{type_}"
+    alias = f"x.{type_}"
+    zc, browser, events = await _start_browser(aiozc, type_)
+    zc.record_manager.async_updates_from_response(
+        mock_incoming_msg([r.DNSPointer(subtype, const._TYPE_PTR, const._CLASS_IN, 4500, alias)])
+    )
+    zc.record_manager.async_updates_from_response(
+        mock_incoming_msg(
+            [
+                r.DNSPointer(type_, const._TYPE_PTR, const._CLASS_IN, 4500, alias),
+                r.DNSPointer(subtype, const._TYPE_PTR, const._CLASS_IN, 0, alias),
+            ]
+        )
+    )
+    await asyncio.sleep(0)
+    assert (type_, alias, ServiceStateChange.Removed) not in events
+    assert browser.query_scheduler._next_scheduled_for_alias[alias].name == type_
+    await browser.async_cancel()
+
+
+@pytest.mark.asyncio
+async def test_browser_resolves_subtype_removals_when_subclass_skips_complete(aiozc: AsyncZeroconf) -> None:
+    """Subtype removals left by an async_update_records_complete override are resolved on the next batch."""
+    type_ = "_http._tcp.local."
+    subtype = f"_printer._sub.{type_}"
+    alias = f"x.{type_}"
+    zc = aiozc.zeroconf
+    await zc.async_wait_for_start()
+
+    class _NoCompleteBrowser(AsyncServiceBrowser):
+        def async_update_records_complete(self) -> None:
+            """Skip the base completion step."""
+
+    browser = _NoCompleteBrowser(zc, type_, handlers=[lambda **kwargs: None])
+    zc.record_manager.async_updates_from_response(
+        mock_incoming_msg(
+            [
+                r.DNSPointer(type_, const._TYPE_PTR, const._CLASS_IN, 4500, alias),
+                r.DNSPointer(subtype, const._TYPE_PTR, const._CLASS_IN, 4500, alias),
+            ]
+        )
+    )
+    browser.query_scheduler.cancel_ptr_refresh(
+        r.DNSPointer(subtype, const._TYPE_PTR, const._CLASS_IN, 0, alias)
+    )
+    zc.record_manager.async_updates_from_response(
+        mock_incoming_msg([r.DNSPointer(subtype, const._TYPE_PTR, const._CLASS_IN, 0, alias)])
+    )
+    assert alias not in browser.query_scheduler._next_scheduled_for_alias
+
+    zc.record_manager.async_updates_from_response(
+        mock_incoming_msg([r.DNSText(f"other.{type_}", const._TYPE_TXT, const._CLASS_IN, 4500, b"")])
+    )
+    assert browser.query_scheduler._next_scheduled_for_alias[alias].name == type_
+    await browser.async_cancel()
+
+
+@pytest.mark.asyncio
+async def test_browser_reports_cached_ptr_with_differently_cased_owner(aiozc: AsyncZeroconf) -> None:
+    """A browser started after a case-variant PTR was cached reports it as it would a live one."""
+    type_ = "_http._tcp.local."
+    alias = f"x.{type_}"
+    aiozc.zeroconf.cache.async_add_records(
+        [r.DNSPointer("_HTTP._TCP.local.", const._TYPE_PTR, const._CLASS_IN, 4500, alias)]
+    )
+    _, browser, events = await _start_browser(aiozc, type_)
+    await asyncio.sleep(0)
+    assert events == [(type_, alias, ServiceStateChange.Added)]
+    assert alias in browser.query_scheduler._next_scheduled_for_alias
+    await browser.async_cancel()
+
+
+@pytest.mark.asyncio
+async def test_browser_drops_refresh_when_response_says_goodbye_and_resends_ptr(aiozc: AsyncZeroconf) -> None:
+    """A goodbye wins over a live copy of the same PTR in one response, in the cache and the scheduler."""
+    type_ = "_http._tcp.local."
+    alias = f"x.{type_}"
+    zc, browser, events = await _start_browser(aiozc, type_)
+    ptr = r.DNSPointer(type_, const._TYPE_PTR, const._CLASS_IN, 4500, alias)
+    zc.record_manager.async_updates_from_response(mock_incoming_msg([ptr]))
+    goodbye = r.DNSPointer(type_, const._TYPE_PTR, const._CLASS_IN, 0, alias)
+    fresh = r.DNSPointer(type_, const._TYPE_PTR, const._CLASS_IN, 4500, alias)
+    zc.record_manager.async_updates_from_response(mock_incoming_msg([goodbye, fresh]))
+    await asyncio.sleep(0)
+
+    assert zc.cache.current_entry_with_name_and_alias(type_, alias) is None
+    assert alias not in browser.query_scheduler._next_scheduled_for_alias
+    assert events == [(type_, alias, ServiceStateChange.Added), (type_, alias, ServiceStateChange.Removed)]
+    await browser.async_cancel()
+
+
+@pytest.mark.asyncio
+async def test_async_browser_fires_each_event_once_when_a_handler_raises(aiozc: AsyncZeroconf) -> None:
+    """Events fired before a handler raised are not refired, and unfired ones are still delivered."""
+    type_ = "_http._tcp.local."
+    zc, browser, events = await _start_browser(aiozc, type_)
+
+    def raise_on_second(**_: object) -> None:
+        if len(events) == 2:
+            raise RuntimeError
+
+    browser.service_state_changed.register_handler(raise_on_second)
+    ptrs = [r.DNSPointer(type_, const._TYPE_PTR, const._CLASS_IN, 4500, f"{n}.{type_}") for n in "abcd"]
+    with pytest.raises(RuntimeError):
+        zc.record_manager.async_updates_from_response(mock_incoming_msg(ptrs[:3]))
+    zc.record_manager.async_updates_from_response(mock_incoming_msg(ptrs[3:]))
+
+    assert [event[1] for event in events] == [f"{n}.{type_}" for n in "abcd"]
+    await browser.async_cancel()
+
+
+@pytest.mark.asyncio
+async def test_browser_updates_match_record_names_case_insensitively(aiozc: AsyncZeroconf) -> None:
+    """A TXT record whose instance name differs only in case still fires Updated."""
+    type_ = "_http._tcp.local."
+    zc, browser, events = await _start_browser(aiozc, type_)
+    name = "X._HTTP._TCP.local."
+    zc.record_manager.async_updates_from_response(
+        mock_incoming_msg([r.DNSText(name, const._TYPE_TXT, const._CLASS_IN, 4500, b"\x03a=b")])
+    )
+    await asyncio.sleep(0)
+    assert events == [(type_, name, ServiceStateChange.Updated)]
+    await browser.async_cancel()
+
+
+@pytest.mark.asyncio
+async def test_browser_address_updates_keep_mixed_case_type_spelling(aiozc: AsyncZeroconf) -> None:
+    """An address update reaches a service through its SRV and reports the browser's type spelling."""
+    type_ = "_Http._tcp.local."
+    name = "x._http._tcp.local."
+    zc, browser, events = await _start_browser(aiozc, type_)
+    zc.cache.async_add_records(
+        [r.DNSService(name, const._TYPE_SRV, const._CLASS_IN, 120, 0, 0, 80, "host.local.")]
+    )
+    zc.record_manager.async_updates_from_response(
+        mock_incoming_msg(
+            [r.DNSAddress("host.local.", const._TYPE_A, const._CLASS_IN, 120, socket.inet_aton("10.0.0.1"))]
+        )
+    )
+    await asyncio.sleep(0)
+    assert events == [(type_, name, ServiceStateChange.Updated)]
+    await browser.async_cancel()
+
+
+def _http_scheduler(zc: Zeroconf, delay: int = const._BROWSER_TIME) -> _services_browser.QueryScheduler:
+    """Return a QueryScheduler for _http._tcp.local. with no startup delay."""
+    return _services_browser.QueryScheduler(zc, {"_http._tcp.local."}, None, 0, True, delay, (0, 0), None)
+
+
+def _http_ptr(alias: str, ttl: int, created: float | None = None) -> r.DNSPointer:
+    return r.DNSPointer("_http._tcp.local.", const._TYPE_PTR, const._CLASS_IN, ttl, alias, created=created)
+
+
+def _ready_handles(loop: asyncio.AbstractEventLoop) -> list[asyncio.TimerHandle]:
+    """Return the live timer handles that run a QueryScheduler's ready queries."""
+    return [
+        handle
+        for handle in loop._scheduled  # type: ignore[attr-defined]
+        if not handle.cancelled() and getattr(handle._callback, "__name__", "") == "_process_ready_types"
+    ]
+
+
+def _ready_runs(loop: asyncio.AbstractEventLoop) -> list[float]:
+    """Return when each live QueryScheduler ready run is armed for."""
+    return [handle.when() for handle in _ready_handles(loop)]
+
+
+def _finish_startup(
+    query_scheduler: _services_browser.QueryScheduler, loop: asyncio.AbstractEventLoop
+) -> None:
+    """Run the startup queries, then cancel the ready run they arm so the test drives it."""
+    for _ in range(_services_browser.STARTUP_QUERIES):
+        query_scheduler._process_startup_queries()
+    for handle in _ready_handles(loop):
+        handle.cancel()
+
+
+@pytest.mark.asyncio
+async def test_query_scheduler_advances_timer_for_earlier_refresh(aiozc: AsyncZeroconf) -> None:
+    """An earlier refresh moves the armed run up, but no closer than the query spacing."""
+    delay = const._BROWSER_TIME
+    zc = aiozc.zeroconf
+    await zc.async_wait_for_start()
+    query_scheduler = _http_scheduler(zc, delay)
+    loop = asyncio.get_running_loop()
+
+    with patch.object(zc, "async_send"):
+        query_scheduler.start(loop)
+        query_scheduler.reschedule_ptr_first_refresh(_http_ptr("startup._http._tcp.local.", 120))
+        assert _ready_runs(loop) == []
+
+        _finish_startup(query_scheduler, loop)
+        query_scheduler.cancel_ptr_refresh(_http_ptr("startup._http._tcp.local.", 0))
+        long_ptr = _http_ptr("long._http._tcp.local.", 9000)
+        query_scheduler.reschedule_ptr_first_refresh(long_ptr)
+        now_millis = current_time_millis()
+        query_scheduler._process_ready_types()
+        long_when = long_ptr.get_expiration_time(const._EXPIRE_REFRESH_TIME_PERCENT)
+        assert _ready_runs(loop) == [pytest.approx(millis_to_seconds(long_when))]
+
+        short_ptr = _http_ptr("short._http._tcp.local.", 4500)
+        query_scheduler.reschedule_ptr_first_refresh(short_ptr)
+        short_when = short_ptr.get_expiration_time(const._EXPIRE_REFRESH_TIME_PERCENT)
+        assert _ready_runs(loop) == [pytest.approx(millis_to_seconds(short_when))]
+
+        earliest = [pytest.approx(millis_to_seconds(now_millis + delay), abs=0.1)]
+        query_scheduler.reschedule_ptr_first_refresh(_http_ptr("now._http._tcp.local.", 1))
+        assert _ready_runs(loop) == earliest
+        query_scheduler.reschedule_ptr_first_refresh(_http_ptr("now2._http._tcp.local.", 1))
+        assert _ready_runs(loop) == earliest
+        query_scheduler.stop()
+        assert _ready_runs(loop) == []
+
+
+@pytest.mark.asyncio
+async def test_query_scheduler_arms_timer_for_rescue_before_long_refresh(aiozc: AsyncZeroconf) -> None:
+    """A rescue query pushed while running is armed even when a later refresh heads the heap."""
+    zc = aiozc.zeroconf
+    await zc.async_wait_for_start()
+    query_scheduler = _http_scheduler(zc)
+    loop = asyncio.get_running_loop()
+
+    with patch.object(zc, "async_send"):
+        query_scheduler.start(loop)
+        _finish_startup(query_scheduler, loop)
+        now_millis = current_time_millis()
+        # Refresh already due with 24s of the 120s TTL left: the rescue lands 12s from now.
+        query_scheduler.reschedule_ptr_first_refresh(
+            _http_ptr("short._http._tcp.local.", 120, created=now_millis - 96_000)
+        )
+        query_scheduler.reschedule_ptr_first_refresh(_http_ptr("long._http._tcp.local.", 9000))
+        query_scheduler._process_ready_types()
+        rescue_seconds = millis_to_seconds(now_millis + 12_000)
+        assert _ready_runs(loop) == [pytest.approx(rescue_seconds, abs=0.1)]
+        query_scheduler.stop()
+
+
+@pytest.mark.asyncio
+async def test_browser_updates_when_flushed_srv_returns_before_cleanup(aiozc: AsyncZeroconf) -> None:
+    """An SRV flushed by a cache-flush answer and answered again before cleanup fires Updated."""
+    type_ = "_http._tcp.local."
+    name = f"speaker.{type_}"
+    zc, browser, events = await _start_browser(aiozc, type_)
+    base = current_time_millis()
+
+    updated = [(type_, name, ServiceStateChange.Updated)]
+    for offset_millis, target, expected in (
+        (0, "a.local.", updated),
+        (20_000, "b.local.", updated),
+        # a was flushed at 20s and expired a second later, but is not purged yet.
+        (25_000, "a.local.", updated),
+        # b is still inside its one-second flush window, so it has not changed.
+        (25_500, "b.local.", []),
+        (26_000, "a.local.", []),
+    ):
+        srv = r.DNSService(
+            name, const._TYPE_SRV, const._CLASS_IN | const._CLASS_UNIQUE, 120, 0, 0, 80, target
+        )
+        zc.record_manager.async_updates_from_response(mock_incoming_msg([srv], now=base + offset_millis))
+        await asyncio.sleep(0)
+        assert events == expected, (offset_millis, target)
+        events.clear()
+    await browser.async_cancel()

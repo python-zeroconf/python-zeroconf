@@ -141,7 +141,7 @@ class DNSQuestion(DNSEntry):
         return _format_display("DNSQuestion", [("mode", mode), *self._display_fields()])
 
     def answered_by(self, rec: DNSRecord) -> bool:
-        return self.class_ == rec.class_ and self.type in (rec.type, _TYPE_ANY) and self.name == rec.name
+        return self.class_ == rec.class_ and self.type in (rec.type, _TYPE_ANY) and self.key == rec.key
 
     @property
     def max_size(self) -> int:

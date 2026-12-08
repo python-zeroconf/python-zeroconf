@@ -142,12 +142,12 @@ def aaaa_response_packet(name: str, *addresses: str) -> bytes:
     return generated.packets()[0]
 
 
-def mock_incoming_msg(records: Iterable[DNSRecord]) -> DNSIncoming:
-    """Build a `DNSIncoming` response message from a list of `DNSRecord`s."""
+def mock_incoming_msg(records: Iterable[DNSRecord], now: float | None = None) -> DNSIncoming:
+    """Build a `DNSIncoming` response message from a list of `DNSRecord`s, received at ``now``."""
     generated = DNSOutgoing(const._FLAGS_QR_RESPONSE)
     for record in records:
         generated.add_answer_at_time(record, 0)
-    return DNSIncoming(generated.packets()[0])
+    return DNSIncoming(generated.packets()[0], now=now)
 
 
 def _inject_responses(zc: Zeroconf, msgs: list[DNSIncoming]) -> None:

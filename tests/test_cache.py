@@ -10,6 +10,9 @@ import pytest
 
 import zeroconf as r
 from zeroconf import const
+from zeroconf._handlers.record_manager import RecordManager
+
+from . import mock_incoming_msg
 
 log = logging.getLogger("zeroconf")
 original_logging_level = logging.NOTSET
@@ -258,6 +261,7 @@ class TestDNSCacheAPI(unittest.TestCase):
         cache = r.DNSCache()
         cache.async_add_records([record1, record2])
         assert cache.current_entry_with_name_and_alias("irrelevant", "x.irrelevant") == record1
+        assert cache.current_entry_with_name_and_alias("irrelevant", "X.IRRELEVANT") == record1
 
     def test_name(self):
         record1 = r.DNSService(
@@ -583,6 +587,80 @@ def test_cache_eviction_victim_shares_key_with_new_record() -> None:
     assert total == cache._total_records
 
 
+def _fill_to_cap(cache: r.DNSCache, now: float) -> None:
+    """Fill the cache to its cap with long-lived A records, oldest first."""
+    cache.async_add_records(
+        _addr(f"fill-{i}.local.", i, ttl=2_000_000, created=now + i) for i in range(const._MAX_CACHE_RECORDS)
+    )
+
+
+def test_cache_eviction_appends_to_evicted_sink() -> None:
+    """Records evicted by the size cap are appended to the caller's list."""
+    cache = r.DNSCache()
+    now = r.current_time_millis()
+    evicted: list[r.DNSRecord] = []
+    _fill_to_cap(cache, now)
+    cache.async_add_records([_addr("trigger.local.", 0xFFFF, created=now)], evicted)
+
+    assert [record.name for record in evicted] == ["fill-0.local."]
+
+
+class _CapturingListener(r.RecordUpdateListener):
+    def __init__(self) -> None:
+        self.batches: list[list[r.RecordUpdate]] = []
+
+    def async_update_records(self, zc: r.Zeroconf, now: float, records: list[r.RecordUpdate]) -> None:
+        self.batches.append(records)
+
+
+def test_record_manager_reports_evictions_the_cache_no_longer_holds() -> None:
+    """Evictions are sent as their own expired batch, skipping records re-added by the same response."""
+    zc = unittest.mock.Mock(cache=r.DNSCache())
+    manager = RecordManager(zc)
+    listener = _CapturingListener()
+    manager.listeners.add(listener)
+    now = r.current_time_millis()
+    _fill_to_cap(zc.cache, now)
+
+    manager.async_updates_from_response(
+        mock_incoming_msg(
+            [
+                _addr("trigger.local.", 0xFFFF, created=now),
+                _addr("fill-0.local.", 0, ttl=2_000_000, created=now),
+            ]
+        )
+    )
+
+    evicted_batch = listener.batches[-1]
+    assert [update.new.name for update in evicted_batch] == ["trigger.local."]
+    assert evicted_batch[0].new.is_expired(r.current_time_millis())
+    assert "fill-0.local." in zc.cache.cache
+
+
+def test_record_manager_sends_evictions_only_to_listeners_registered_throughout() -> None:
+    """Listeners added or removed by the completion callbacks do not get the eviction batch."""
+    zc = unittest.mock.Mock(cache=r.DNSCache())
+    manager = RecordManager(zc)
+    late = _CapturingListener()
+    gone = _CapturingListener()
+
+    class _Registering(_CapturingListener):
+        def async_update_records_complete(self) -> None:
+            manager.listeners.add(late)
+            manager.listeners.discard(gone)
+
+    early = _Registering()
+    manager.listeners.update((early, gone))
+    now = r.current_time_millis()
+    _fill_to_cap(zc.cache, now)
+
+    manager.async_updates_from_response(mock_incoming_msg([_addr("trigger.local.", 0xFFFF, created=now)]))
+
+    assert [update.new.name for update in early.batches[-1]] == ["fill-0.local."]
+    assert late.batches == []
+    assert len(gone.batches) == 1
+
+
 def test_cache_dnsnsec_at_cap_evicts_prior_record() -> None:
     """A single DNSNsec arriving at the cap evicts one prior record and stays reachable."""
     cache = r.DNSCache()
@@ -719,3 +797,56 @@ def test_cache_total_records_invariant_under_mixed_ops() -> None:
         cache.async_add_records([rec])
         assert cache._total_records == actual()
     assert cache._total_records == const._MAX_CACHE_RECORDS
+
+
+def test_record_manager_goodbye_at_cap_frees_its_slot_before_additions() -> None:
+    """At the cap, a goodbye makes room for an addition in the same response and is reported once."""
+    zc = unittest.mock.Mock(cache=r.DNSCache())
+    manager = RecordManager(zc)
+    listener = _CapturingListener()
+    manager.listeners.add(listener)
+    now = r.current_time_millis()
+    _fill_to_cap(zc.cache, now)
+
+    manager.async_updates_from_response(
+        mock_incoming_msg(
+            [
+                _addr("trigger.local.", 0xFFFF, created=now),
+                _addr("fill-0.local.", 0, ttl=0, created=now),
+            ]
+        )
+    )
+
+    assert zc.cache.async_get_unique(_addr("fill-0.local.", 0)) is None
+    assert zc.cache.async_get_unique(_addr("fill-1.local.", 1)) is not None
+    assert zc.cache.async_get_unique(_addr("trigger.local.", 0xFFFF)) is not None
+    reported = [update.new.name for batch in listener.batches for update in batch]
+    assert reported.count("fill-0.local.") == 1
+
+
+def test_record_manager_reports_evictions_when_a_completion_callback_raises() -> None:
+    """A raising completion callback still lets the eviction batch through, and nothing carries over."""
+    zc = unittest.mock.Mock(cache=r.DNSCache())
+    manager = RecordManager(zc)
+
+    class _Raising(_CapturingListener):
+        def async_update_records_complete(self) -> None:
+            raise RuntimeError
+
+    raising = _Raising()
+    listener = _CapturingListener()
+    manager.listeners.update((raising, listener))
+    now = r.current_time_millis()
+    _fill_to_cap(zc.cache, now)
+
+    with pytest.raises(RuntimeError):
+        manager.async_updates_from_response(mock_incoming_msg([_addr("trigger.local.", 0xFFFF, created=now)]))
+    assert [[update.new.name for update in batch] for batch in listener.batches] == [
+        ["trigger.local."],
+        ["fill-0.local."],
+    ]
+
+    manager.listeners.discard(raising)
+    listener.batches.clear()
+    manager.async_updates_from_response(mock_incoming_msg([_addr("trigger.local.", 0xFFFF, created=now)]))
+    assert [[update.new.name for update in batch] for batch in listener.batches] == [["trigger.local."]]

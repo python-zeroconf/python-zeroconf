@@ -86,13 +86,13 @@ ifaddr = ">=0.1.7"
 [tool.poetry.group.dev.dependencies]
 pytest = ">=9.2.0,<10.0"
 pytest-cov = ">=4,<8"
-pytest-asyncio = ">=1.4.1,<1.5.0"
-cython = "^3.3.0"
+pytest-asyncio = ">=1.5.0,<1.6.0"
+cython = "^3.3.1"
 setuptools = ">=84.2.1,<85.0.0"
 pytest-timeout = "^2.1.0"
-pytest-codspeed = ">=5.0.3,<6.0"
+pytest-codspeed = ">=5.0.4,<6.0"
 blockbuster = ">=1.5.29,<2.0.0"
-hypothesis = {version = "^6.168.5", markers = "implementation_name == 'cpython'"}
+hypothesis = {version = "^6.170.28", markers = "implementation_name == 'cpython'"}
 
 [tool.poetry.group.docs.dependencies]
 sphinx = "^7.4.7 || ^8.1.3"
