@@ -1835,9 +1835,9 @@ async def test_query_scheduler_keys_aliases_case_insensitively(aiozc: AsyncZeroc
 
 
 async def _start_browser(
-    aiozc: AsyncZeroconf, type_: str
+    aiozc: AsyncZeroconf, type_: str | list[str]
 ) -> tuple[Zeroconf, AsyncServiceBrowser, list[tuple[str, str, ServiceStateChange]]]:
-    """Start a browser for ``type_`` that records (service_type, name, state_change) events."""
+    """Start a browser for one or more types that records (service_type, name, state_change) events."""
     zc = aiozc.zeroconf
     await zc.async_wait_for_start()
     events: list[tuple[str, str, ServiceStateChange]] = []
@@ -1975,14 +1975,7 @@ async def test_browser_watching_type_and_subtype_keeps_base_refresh(aiozc: Async
     type_ = "_http._tcp.local."
     subtype = f"_printer._sub.{type_}"
     alias = f"x.{type_}"
-    zc = aiozc.zeroconf
-    await zc.async_wait_for_start()
-    events: list[tuple[str, str, ServiceStateChange]] = []
-
-    def on_change(zeroconf, service_type, name, state_change):
-        events.append((service_type, name, state_change))
-
-    browser = AsyncServiceBrowser(zc, [type_, subtype], handlers=[on_change])
+    zc, browser, events = await _start_browser(aiozc, [type_, subtype])
     zc.record_manager.async_updates_from_response(
         mock_incoming_msg(
             [
@@ -1996,6 +1989,57 @@ async def test_browser_watching_type_and_subtype_keeps_base_refresh(aiozc: Async
     )
     await asyncio.sleep(0)
     assert (subtype, alias, ServiceStateChange.Removed) in events
+    assert (type_, alias, ServiceStateChange.Removed) not in events
+    assert browser.query_scheduler._next_scheduled_for_alias[alias].name == type_
+    await browser.async_cancel()
+
+
+@pytest.mark.asyncio
+async def test_browser_restores_base_refresh_when_subtype_expires(aiozc: AsyncZeroconf) -> None:
+    """A subtype PTR expiring after its refresh ran out schedules a refresh for the cached base PTR."""
+    type_ = "_http._tcp.local."
+    subtype = f"_printer._sub.{type_}"
+    alias = f"x.{type_}"
+    zc, browser, events = await _start_browser(aiozc, type_)
+    zc.record_manager.async_updates_from_response(
+        mock_incoming_msg(
+            [
+                r.DNSPointer(type_, const._TYPE_PTR, const._CLASS_IN, 4500, alias),
+                r.DNSPointer(subtype, const._TYPE_PTR, const._CLASS_IN, 4500, alias),
+            ]
+        )
+    )
+    browser.query_scheduler.cancel_ptr_refresh(
+        r.DNSPointer(subtype, const._TYPE_PTR, const._CLASS_IN, 0, alias)
+    )
+    zc.record_manager.async_updates_from_response(
+        mock_incoming_msg([r.DNSPointer(subtype, const._TYPE_PTR, const._CLASS_IN, 0, alias)])
+    )
+    await asyncio.sleep(0)
+    assert (type_, alias, ServiceStateChange.Removed) not in events
+    assert browser.query_scheduler._next_scheduled_for_alias[alias].name == type_
+    await browser.async_cancel()
+
+
+@pytest.mark.asyncio
+async def test_browser_base_added_with_subtype_goodbye_keeps_refresh(aiozc: AsyncZeroconf) -> None:
+    """A response adding the base PTR and saying goodbye to the subtype PTR keeps the base refreshed."""
+    type_ = "_http._tcp.local."
+    subtype = f"_printer._sub.{type_}"
+    alias = f"x.{type_}"
+    zc, browser, events = await _start_browser(aiozc, type_)
+    zc.record_manager.async_updates_from_response(
+        mock_incoming_msg([r.DNSPointer(subtype, const._TYPE_PTR, const._CLASS_IN, 4500, alias)])
+    )
+    zc.record_manager.async_updates_from_response(
+        mock_incoming_msg(
+            [
+                r.DNSPointer(type_, const._TYPE_PTR, const._CLASS_IN, 4500, alias),
+                r.DNSPointer(subtype, const._TYPE_PTR, const._CLASS_IN, 0, alias),
+            ]
+        )
+    )
+    await asyncio.sleep(0)
     assert (type_, alias, ServiceStateChange.Removed) not in events
     assert browser.query_scheduler._next_scheduled_for_alias[alias].name == type_
     await browser.async_cancel()

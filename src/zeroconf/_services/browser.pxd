@@ -92,9 +92,6 @@ cdef class QueryScheduler:
     @cython.locals(current=_ScheduledPTRQuery, expire_time=double)
     cpdef void reschedule_ptr_first_refresh(self, DNSPointer pointer)
 
-    @cython.locals(scheduled=_ScheduledPTRQuery)
-    cpdef void retarget_ptr_refresh(self, DNSPointer pointer)
-
     @cython.locals(ttl_millis="unsigned int", additional_wait=double, next_query_time=double)
     cpdef void schedule_rescue_query(self, _ScheduledPTRQuery query, double now_millis, float additional_percentage)
 
@@ -111,6 +108,7 @@ cdef class _ServiceBrowserBase(RecordUpdateListener):
     cdef public cython.set types
     cdef dict _types_by_key
     cdef set _type_keys
+    cdef public list _subtype_removals
     cdef public object zc
     cdef DNSCache _cache
     cdef object _loop
@@ -120,9 +118,12 @@ cdef class _ServiceBrowserBase(RecordUpdateListener):
     cdef public bint done
     cdef public object _query_sender_task
 
+    @cython.locals(removals=list, base=DNSPointer, pointer=DNSPointer, now=double)
+    cpdef void _async_resolve_subtype_removals(self)
+
     cpdef void _enqueue_callback(self, object state_change, object type_, object name)
 
-    @cython.locals(record_update=RecordUpdate, record=DNSRecord, cache=DNSCache, service=DNSRecord, pointer=DNSPointer, remaining=DNSPointer, survivor=DNSPointer, expired=bint, matched=bint)
+    @cython.locals(record_update=RecordUpdate, record=DNSRecord, cache=DNSCache, service=DNSRecord, pointer=DNSPointer, type_keys=set)
     cpdef void async_update_records(self, object zc, double now, cython.list records)
 
     cpdef cython.list _names_matching_types(self, object types)
