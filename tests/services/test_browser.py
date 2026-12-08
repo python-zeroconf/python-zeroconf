@@ -2260,3 +2260,31 @@ async def test_query_scheduler_arms_timer_for_rescue_before_long_refresh(aiozc: 
         rescue_seconds = millis_to_seconds(now_millis + 12_000)
         assert _ready_runs(loop) == [pytest.approx(rescue_seconds, abs=0.1)]
         query_scheduler.stop()
+
+
+@pytest.mark.asyncio
+async def test_browser_updates_when_flushed_srv_returns_before_cleanup(aiozc: AsyncZeroconf) -> None:
+    """An SRV flushed by a cache-flush answer and answered again before cleanup fires Updated."""
+    type_ = "_http._tcp.local."
+    name = f"speaker.{type_}"
+    zc, browser, events = await _start_browser(aiozc, type_)
+    base = current_time_millis()
+
+    updated = [(type_, name, ServiceStateChange.Updated)]
+    for offset_millis, target, expected in (
+        (0, "a.local.", updated),
+        (20_000, "b.local.", updated),
+        # a was flushed at 20s and expired a second later, but is not purged yet.
+        (25_000, "a.local.", updated),
+        # b is still inside its one-second flush window, so it has not changed.
+        (25_500, "b.local.", []),
+        (26_000, "a.local.", []),
+    ):
+        srv = r.DNSService(
+            name, const._TYPE_SRV, const._CLASS_IN | const._CLASS_UNIQUE, 120, 0, 0, 80, target
+        )
+        zc.record_manager.async_updates_from_response(mock_incoming_msg([srv], now=base + offset_millis))
+        await asyncio.sleep(0)
+        assert events == expected, (offset_millis, target)
+        events.clear()
+    await browser.async_cancel()

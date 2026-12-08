@@ -129,7 +129,7 @@ cdef class _ServiceBrowserBase(RecordUpdateListener):
 
     cpdef void _enqueue_callback(self, object state_change, object type_, object name)
 
-    @cython.locals(record_update=RecordUpdate, record=DNSRecord, cache=DNSCache, service=DNSRecord, pointer=DNSPointer, type_keys=set)
+    @cython.locals(record_update=RecordUpdate, record=DNSRecord, old_record=DNSRecord, cache=DNSCache, service=DNSRecord, pointer=DNSPointer, type_keys=set)
     cpdef void async_update_records(self, object zc, double now, cython.list records)
 
     @cython.locals(record=DNSRecord)
