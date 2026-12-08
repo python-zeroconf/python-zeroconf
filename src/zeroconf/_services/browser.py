@@ -700,9 +700,12 @@ class _ServiceBrowserBase(RecordUpdateListener):
         """
         if self._subtype_removals:
             self._async_resolve_subtype_removals()
-        for pending in self._pending_handlers.items():
-            self._fire_service_state_changed_event(pending)
-        self._pending_handlers.clear()
+        pending_handlers = self._pending_handlers
+        if pending_handlers:
+            # Removed as they fire so a raising handler neither refires nor drops events.
+            for pending in list(pending_handlers.items()):
+                del pending_handlers[pending[0]]
+                self._fire_service_state_changed_event(pending)
 
     @property
     def service_state_changed(self) -> SignalRegistrationInterface:

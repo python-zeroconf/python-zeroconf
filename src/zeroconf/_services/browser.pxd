@@ -130,4 +130,5 @@ cdef class _ServiceBrowserBase(RecordUpdateListener):
 
     cpdef _fire_service_state_changed_event(self, cython.tuple event)
 
+    @cython.locals(pending_handlers=dict, pending=tuple)
     cpdef void async_update_records_complete(self)

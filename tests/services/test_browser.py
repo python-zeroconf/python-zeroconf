@@ -2120,3 +2120,26 @@ async def test_browser_drops_refresh_when_response_says_goodbye_and_resends_ptr(
     assert alias not in browser.query_scheduler._next_scheduled_for_alias
     assert events == [(type_, alias, ServiceStateChange.Added), (type_, alias, ServiceStateChange.Removed)]
     await browser.async_cancel()
+
+
+@pytest.mark.asyncio
+async def test_async_browser_fires_each_event_once_when_a_handler_raises(aiozc: AsyncZeroconf) -> None:
+    """Events are neither refired nor dropped when a handler raises partway through a batch."""
+    type_ = "_http._tcp.local."
+    zc, browser, events = await _start_browser(aiozc, type_)
+    calls = 0
+
+    def raise_on_second(zeroconf, service_type, name, state_change):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError
+
+    browser.service_state_changed.register_handler(raise_on_second)
+    ptrs = [r.DNSPointer(type_, const._TYPE_PTR, const._CLASS_IN, 4500, f"{n}.{type_}") for n in "abcd"]
+    with pytest.raises(RuntimeError):
+        zc.record_manager.async_updates_from_response(mock_incoming_msg(ptrs[:3]))
+    zc.record_manager.async_updates_from_response(mock_incoming_msg(ptrs[3:]))
+
+    assert [event[1] for event in events] == [f"{n}.{type_}" for n in "abcd"]
+    await browser.async_cancel()
