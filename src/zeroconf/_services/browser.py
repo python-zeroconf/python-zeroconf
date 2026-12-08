@@ -25,7 +25,7 @@ from typing import (
     cast,
 )
 
-from .._dns import DNSPointer, DNSQuestion, DNSQuestionType
+from .._dns import DNSPointer, DNSQuestion, DNSQuestionType, DNSRecord
 from .._logger import log
 from .._protocol.outgoing import DNSOutgoing
 from .._record_update import RecordUpdate
@@ -658,7 +658,7 @@ class _ServiceBrowserBase(RecordUpdateListener):
                     self.query_scheduler.reschedule_ptr_first_refresh(pointer)
                     continue
                 for type_key in type_keys:
-                    type_ = self._types_by_key.get(type_key, type_key) if self._types_by_key else type_key
+                    type_ = self._browsed_type(type_key)
                     if old_record is None:
                         self._enqueue_callback(SERVICE_STATE_CHANGE_ADDED, type_, pointer.alias)
                     elif type_key != pointer.key:
@@ -680,13 +680,12 @@ class _ServiceBrowserBase(RecordUpdateListener):
 
             if record_type in _ADDRESS_RECORD_TYPES:
                 cache = self._cache
-                names = {service.name for service in cache.async_entries_with_server(record.name)}
                 # Iterate through the DNSCache and callback any services that use this address
-                for type_, name in self._names_matching_types(names):
+                for type_, name in self._names_matching_types(cache.async_entries_with_server(record.name)):
                     self._enqueue_callback(SERVICE_STATE_CHANGE_UPDATED, type_, name)
                 continue
 
-            for type_, name in self._names_matching_types((record.name,)):
+            for type_, name in self._names_matching_types((record,)):
                 self._enqueue_callback(SERVICE_STATE_CHANGE_UPDATED, type_, name)
 
     def async_update_records_complete(self) -> None:
@@ -753,6 +752,12 @@ class _ServiceBrowserBase(RecordUpdateListener):
             await self.zc.async_wait_for_start()
         self.query_scheduler.start(self._loop)
 
+    def _browsed_type(self, type_key: str) -> str:
+        """Return the browsed type for a lowercased type key, in the caller's spelling."""
+        if self._types_by_key:
+            return self._types_by_key.get(type_key, type_key)
+        return type_key
+
     def _enqueue_callback(
         self,
         state_change: ServiceStateChange,
@@ -789,10 +794,13 @@ class _ServiceBrowserBase(RecordUpdateListener):
             state_change=state_change,
         )
 
-    def _names_matching_types(self, names: Iterable[str]) -> list[tuple[str, str]]:
-        """Return the type and name for records matching the types we are browsing."""
+    def _names_matching_types(self, records: Iterable[DNSRecord]) -> list[tuple[str, str]]:
+        """Return the browsed type and name for records under a browsed type."""
         return [
-            (type_, name) for name in names for type_ in self.types.intersection(cached_possible_types(name))
+            (self._browsed_type(type_key), record.name)
+            for record in records
+            for type_key in cached_possible_types(record.key)
+            if type_key in self._type_keys
         ]
 
 
