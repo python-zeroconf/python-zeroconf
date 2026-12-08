@@ -26,7 +26,9 @@ cdef object QU_QUESTION
 
 cdef object _FLAGS_QR_QUERY
 
-cdef object heappop, heappush
+cdef object heapify, heappop, heappush
+
+cdef unsigned int _MIN_QUERY_HEAP_REBUILD
 
 cdef class _ScheduledPTRQuery:
 
@@ -80,6 +82,9 @@ cdef class QueryScheduler:
     cdef void _schedule_ptr_refresh(self, DNSPointer pointer, double expire_time_millis, double refresh_time_millis)
 
     cdef void _schedule_ptr_query(self, _ScheduledPTRQuery scheduled_query)
+
+    @cython.locals(query_heap_len="unsigned int", query=_ScheduledPTRQuery)
+    cdef void _maybe_rebuild_heap(self)
 
     @cython.locals(scheduled=_ScheduledPTRQuery)
     cpdef void cancel_ptr_refresh(self, DNSPointer pointer)

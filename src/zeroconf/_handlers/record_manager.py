@@ -164,6 +164,7 @@ class RecordManager:
             new = cache.async_add_records(address_adds)
             if cache.async_add_records(other_adds):
                 new = True
+            self._async_updates_evicted(now)
         # Removes are processed last since
         # ServiceInfo could generate an un-needed query
         # because the data was not yet populated.
@@ -202,3 +203,9 @@ class RecordManager:
         listener.async_update_records(self.zc, now, records)
         listener.async_update_records_complete()
         self.zc.async_notify_all()
+
+    def _async_updates_evicted(self, now: _float) -> None:
+        """Notify listeners of records the cache evicted to stay under its size cap."""
+        cache = self.cache
+        if cache._evicted:
+            self.async_updates(now, [RecordUpdate(record, record) for record in cache.async_pop_evicted()])

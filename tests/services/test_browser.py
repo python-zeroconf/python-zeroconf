@@ -1724,3 +1724,60 @@ def test_service_browser_aaaa_scope_variant_does_not_trigger_update(zc: Zeroconf
         assert updates == [registration_name]
     finally:
         browser.cancel()
+
+
+@pytest.mark.asyncio
+async def test_browser_cancels_refresh_for_records_evicted_by_cache_cap():
+    """PTRs evicted by the cache size cap are reported removed and leave the query scheduler."""
+    type_ = "_http._tcp.local."
+    aiozc = AsyncZeroconf(interfaces=["127.0.0.1"])
+    zc = aiozc.zeroconf
+    await zc.async_wait_for_start()
+    removed: list[str] = []
+
+    def on_change(zeroconf, service_type, name, state_change):
+        if state_change is ServiceStateChange.Removed:
+            removed.append(name)
+
+    browser = AsyncServiceBrowser(zc, type_, handlers=[on_change])
+    overflow = 100
+    out = r.DNSOutgoing(const._FLAGS_QR_RESPONSE)
+    for i in range(const._MAX_CACHE_RECORDS + overflow):
+        out.add_answer_at_time(
+            r.DNSPointer(type_, const._TYPE_PTR, const._CLASS_IN, 2_000_000_000, f"i{i:06d}.{type_}"), 0
+        )
+    for packet in out.packets():
+        zc.record_manager.async_updates_from_response(r.DNSIncoming(packet))
+    await asyncio.sleep(0)
+
+    scheduler = browser.query_scheduler
+    assert len(scheduler._next_scheduled_for_alias) <= const._MAX_CACHE_RECORDS
+    assert f"i000000.{type_}" not in scheduler._next_scheduled_for_alias
+    assert len(removed) >= overflow
+    await browser.async_cancel()
+    await aiozc.async_close()
+
+
+@pytest.mark.asyncio
+async def test_query_scheduler_heap_drops_cancelled_entries():
+    """Rescheduling one alias many times keeps the query heap bounded."""
+    aiozc = AsyncZeroconf(interfaces=["127.0.0.1"])
+    zc = aiozc.zeroconf
+    await zc.async_wait_for_start()
+    type_ = "_http._tcp.local."
+    scheduler = _services_browser.QueryScheduler(
+        zc, {type_}, None, 0, True, const._BROWSER_TIME, (0, 0), None
+    )
+    now = current_time_millis()
+    for i in range(5000):
+        pointer = r.DNSPointer(
+            type_, const._TYPE_PTR, const._CLASS_IN, 2000 + i * 14, f"x.{type_}", created=now
+        )
+        scheduler.reschedule_ptr_first_refresh(pointer)
+        if i % 2:
+            scheduler.cancel_ptr_refresh(pointer)
+
+    assert len(scheduler._query_heap) < 500
+    live = [query for query in scheduler._query_heap if not query.cancelled]
+    assert live == list(scheduler._next_scheduled_for_alias.values())
+    await aiozc.async_close()

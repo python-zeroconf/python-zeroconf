@@ -583,6 +583,22 @@ def test_cache_eviction_victim_shares_key_with_new_record() -> None:
     assert total == cache._total_records
 
 
+def test_cache_eviction_reports_evicted_records_as_expired() -> None:
+    """Records evicted by the size cap are returned once by async_pop_evicted, marked expired."""
+    cache = r.DNSCache()
+    now = r.current_time_millis()
+    cache.async_add_records(
+        _addr(f"fill-{i}.local.", i, ttl=2_000_000, created=now + i) for i in range(const._MAX_CACHE_RECORDS)
+    )
+    assert cache.async_pop_evicted() == []
+
+    cache.async_add_records([_addr("trigger.local.", 0xFFFF, created=now)])
+    evicted = cache.async_pop_evicted()
+    assert [record.name for record in evicted] == ["fill-0.local."]
+    assert evicted[0].is_expired(now)
+    assert cache.async_pop_evicted() == []
+
+
 def test_cache_dnsnsec_at_cap_evicts_prior_record() -> None:
     """A single DNSNsec arriving at the cap evicts one prior record and stays reachable."""
     cache = r.DNSCache()

@@ -85,8 +85,13 @@ DNSPointer_ = DNSPointer
 DNSOutgoing_ = DNSOutgoing
 RecordUpdate_ = RecordUpdate
 
+heapify = heapq.heapify
 heappop = heapq.heappop
 heappush = heapq.heappush
+
+# Cancelled entries are left in the query heap until they reach its head;
+# compact once the heap holds at least this many and cancelled ones dominate.
+_MIN_QUERY_HEAP_REBUILD = 100
 
 
 class _ScheduledPTRQuery:  # noqa: PLW1641
@@ -439,6 +444,16 @@ class QueryScheduler:
         self._next_scheduled_for_alias.clear()
         self._query_heap.clear()
 
+    def _maybe_rebuild_heap(self) -> None:
+        """Drop cancelled entries from ``_query_heap`` when they dominate live ones."""
+        query_heap_len = len(self._query_heap)
+        if (
+            query_heap_len > _MIN_QUERY_HEAP_REBUILD
+            and query_heap_len > len(self._next_scheduled_for_alias) * 2
+        ):
+            self._query_heap = [query for query in self._query_heap if not query.cancelled]
+            heapify(self._query_heap)
+
     def _process_ready_types(self) -> None:
         """Generate a list of ready types that is due and schedule the next time."""
         if TYPE_CHECKING:
@@ -522,6 +537,7 @@ class QueryScheduler:
         """Schedule a query for a pointer."""
         self._next_scheduled_for_alias[scheduled_query.alias] = scheduled_query
         heappush(self._query_heap, scheduled_query)
+        self._maybe_rebuild_heap()
 
     def _schedule_ptr_refresh(
         self,

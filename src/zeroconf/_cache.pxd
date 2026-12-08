@@ -33,8 +33,11 @@ cdef class DNSCache:
     cdef public list _expire_heap
     cdef public dict _expirations
     cdef public unsigned int _total_records
+    cdef public list _evicted
 
     cpdef bint async_add_records(self, object entries)
+
+    cpdef list async_pop_evicted(self)
 
     cpdef void async_remove_records(self, object entries)
 

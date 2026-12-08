@@ -59,6 +59,7 @@ class DNSCache:
         self._expirations: dict[DNSRecord, float] = {}
         self.service_cache: _DNSRecordCacheType = {}
         self._total_records: int = 0
+        self._evicted: list[DNSRecord] = []
 
     # Functions prefixed with async_ are NOT threadsafe and must
     # be run in the event loop.
@@ -173,6 +174,12 @@ class DNSCache:
                 if (now - created_double > _ONE_SECOND) and record not in answers_rrset:
                     # Expire in 1s
                     self._async_set_created_ttl(record, now, 1)
+
+    def async_pop_evicted(self) -> list[DNSRecord]:
+        """Return and clear the records evicted by the size cap, each marked expired."""
+        evicted = self._evicted
+        self._evicted = []
+        return evicted
 
     def async_remove_records(self, entries: Iterable[DNSRecord]) -> None:
         """Remove multiple records.
@@ -300,6 +307,10 @@ class DNSCache:
             if self._expirations.get(record) != when_record[0]:
                 continue
             self._async_remove(record)
+            # Zero the TTL so listeners that check is_expired treat the
+            # eviction as a removal.
+            record._set_created_ttl(record.created, 0)
+            self._evicted.append(record)
             return
 
     def _async_remove(self, record: _DNSRecord) -> None:
