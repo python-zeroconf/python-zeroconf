@@ -28,7 +28,7 @@ cdef object _FLAGS_QR_QUERY
 
 cdef object heapify, heappop, heappush
 
-cdef unsigned int _MIN_QUERY_HEAP_REBUILD
+cdef Py_ssize_t _MIN_QUERY_HEAP_REBUILD
 
 cdef class _ScheduledPTRQuery:
 
@@ -83,7 +83,7 @@ cdef class QueryScheduler:
 
     cdef void _schedule_ptr_query(self, _ScheduledPTRQuery scheduled_query)
 
-    @cython.locals(query_heap_len="unsigned int", query=_ScheduledPTRQuery)
+    @cython.locals(query_heap_len=Py_ssize_t, query=_ScheduledPTRQuery)
     cdef void _maybe_rebuild_heap(self)
 
     @cython.locals(scheduled=_ScheduledPTRQuery)
