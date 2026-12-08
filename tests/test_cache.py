@@ -613,6 +613,29 @@ def test_cache_expire_reports_undrained_evictions() -> None:
     assert cache._total_records == const._MAX_CACHE_RECORDS
 
 
+def test_cache_eviction_not_reported_for_re_added_record() -> None:
+    """A record evicted and then re-added before the drain is not reported as evicted."""
+    cache = r.DNSCache()
+    now = r.current_time_millis()
+    cache.async_add_records(
+        _addr(f"fill-{i}.local.", i, ttl=2_000_000, created=now + i) for i in range(const._MAX_CACHE_RECORDS)
+    )
+    cache.async_add_records([_addr("trigger.local.", 0xFFFF, created=now)])
+    cache.async_add_records([_addr("fill-0.local.", 0, ttl=2_000_000, created=now + 1)])
+
+    assert [record.name for record in cache.async_pop_evicted()] == ["trigger.local."]
+
+
+def test_cache_eviction_queue_is_bounded() -> None:
+    """Undrained evictions from direct adds are capped at the cache size."""
+    cache = r.DNSCache()
+    now = r.current_time_millis()
+    total = const._MAX_CACHE_RECORDS * 2 + 100
+    cache.async_add_records(_addr(f"flood-{i}.local.", i, created=now + i) for i in range(total))
+
+    assert len(cache._evicted) == const._MAX_CACHE_RECORDS
+
+
 def test_cache_dnsnsec_at_cap_evicts_prior_record() -> None:
     """A single DNSNsec arriving at the cap evicts one prior record and stays reachable."""
     cache = r.DNSCache()

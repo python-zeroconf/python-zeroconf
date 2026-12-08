@@ -1777,3 +1777,63 @@ async def test_query_scheduler_heap_drops_cancelled_entries(aiozc: AsyncZeroconf
     assert len(scheduler._query_heap) < 300
     live = [query for query in scheduler._query_heap if not query.cancelled]
     assert live == list(scheduler._next_scheduled_for_alias.values())
+
+
+@pytest.mark.asyncio
+async def test_browser_reports_removed_for_ptr_added_and_evicted_in_one_response(
+    aiozc: AsyncZeroconf,
+) -> None:
+    """A PTR added and evicted by the same response ends with a Removed event."""
+    type_ = "_http._tcp.local."
+    zc = aiozc.zeroconf
+    await zc.async_wait_for_start()
+    events: list[tuple[str, ServiceStateChange]] = []
+
+    def on_change(zeroconf, service_type, name, state_change):
+        events.append((name, state_change))
+
+    browser = AsyncServiceBrowser(zc, type_, handlers=[on_change])
+    fill = r.DNSOutgoing(const._FLAGS_QR_RESPONSE)
+    for i in range(const._MAX_CACHE_RECORDS):
+        fill.add_answer_at_time(
+            r.DNSPointer(
+                "_other._tcp.local.",
+                const._TYPE_PTR,
+                const._CLASS_IN,
+                2_000_000_000,
+                f"f{i}._other._tcp.local.",
+            ),
+            0,
+        )
+    for packet in fill.packets():
+        zc.record_manager.async_updates_from_response(r.DNSIncoming(packet))
+
+    out = r.DNSOutgoing(const._FLAGS_QR_RESPONSE)
+    out.add_answer_at_time(r.DNSPointer(type_, const._TYPE_PTR, const._CLASS_IN, 1200, f"a.{type_}"), 0)
+    out.add_answer_at_time(r.DNSPointer(type_, const._TYPE_PTR, const._CLASS_IN, 1300, f"b.{type_}"), 0)
+    zc.record_manager.async_updates_from_response(r.DNSIncoming(out.packets()[0]))
+    await asyncio.sleep(0)
+
+    assert [state for name, state in events if name == f"a.{type_}"][-1] is ServiceStateChange.Removed
+    assert f"a.{type_}" not in browser.query_scheduler._next_scheduled_for_alias
+    await browser.async_cancel()
+
+
+@pytest.mark.asyncio
+async def test_query_scheduler_keys_aliases_case_insensitively(aiozc: AsyncZeroconf) -> None:
+    """Case variants of one PTR alias share a single scheduler entry."""
+    zc = aiozc.zeroconf
+    await zc.async_wait_for_start()
+    type_ = "_http._tcp.local."
+    scheduler = _services_browser.QueryScheduler(
+        zc, {type_}, None, 0, True, const._BROWSER_TIME, (0, 0), None
+    )
+    now = current_time_millis()
+    for i, alias in enumerate((f"x.{type_}", f"X.{type_}", f"x.{type_.upper()}")):
+        scheduler.reschedule_ptr_first_refresh(
+            r.DNSPointer(type_, const._TYPE_PTR, const._CLASS_IN, 2000 + i * 100, alias, created=now)
+        )
+    assert len(scheduler._next_scheduled_for_alias) == 1
+
+    scheduler.cancel_ptr_refresh(r.DNSPointer(type_, const._TYPE_PTR, const._CLASS_IN, 0, f"X.{type_}"))
+    assert scheduler._next_scheduled_for_alias == {}

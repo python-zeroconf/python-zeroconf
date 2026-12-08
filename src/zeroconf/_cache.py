@@ -179,8 +179,16 @@ class DNSCache:
                     self._async_set_created_ttl(record, now, 1)
 
     def async_pop_evicted(self) -> list[DNSRecord]:
-        """Return and clear the records evicted by the size cap, each marked expired."""
-        evicted = self._evicted
+        """Return and clear the evicted records the cache no longer holds, each marked expired."""
+        evicted: list[DNSRecord] = []
+        for record in self._evicted:
+            store = self.cache.get(record.key)
+            if store is not None and record in store:
+                continue
+            # Zero the TTL so listeners that check is_expired treat the
+            # eviction as a removal.
+            record._set_created_ttl(record.created, 0)
+            evicted.append(record)
         self._evicted = []
         return evicted
 
@@ -310,10 +318,10 @@ class DNSCache:
             if self._expirations.get(record) != when_record[0]:
                 continue
             self._async_remove(record)
-            # Zero the TTL so listeners that check is_expired treat the
-            # eviction as a removal.
-            record._set_created_ttl(record.created, 0)
-            self._evicted.append(record)
+            # RecordManager drains this after every packet; the cap only
+            # bites for direct callers adding huge batches.
+            if len(self._evicted) < _MAX_CACHE_RECORDS:
+                self._evicted.append(record)
             return
 
     def _async_remove(self, record: _DNSRecord) -> None:

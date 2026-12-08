@@ -37,6 +37,7 @@ cdef class DNSCache:
 
     cpdef bint async_add_records(self, object entries)
 
+    @cython.locals(record=DNSRecord, store=cython.dict, evicted=list)
     cpdef list async_pop_evicted(self)
 
     cpdef void async_remove_records(self, object entries)

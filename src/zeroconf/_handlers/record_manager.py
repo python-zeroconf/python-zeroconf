@@ -164,7 +164,6 @@ class RecordManager:
             new = cache.async_add_records(address_adds)
             if cache.async_add_records(other_adds):
                 new = True
-            self._async_updates_evicted(now)
         # Removes are processed last since
         # ServiceInfo could generate an un-needed query
         # because the data was not yet populated.
@@ -172,6 +171,7 @@ class RecordManager:
             cache.async_remove_records(removes)
         if updates:
             self.async_updates_complete(new)
+        self._async_updates_evicted(now)
 
     def _async_merge_address(self, record: DNSAddress) -> DNSAddress | None:
         """Return the cached copy of the AAAA, keeping one per address and preferring a scoped one."""
@@ -205,7 +205,11 @@ class RecordManager:
         self.zc.async_notify_all()
 
     def _async_updates_evicted(self, now: _float) -> None:
-        """Notify listeners of records the cache evicted to stay under its size cap."""
+        """Notify listeners, as a separate batch, of records the cache evicted to stay under its cap."""
         cache = self.cache
-        if cache._evicted:
-            self.async_updates(now, [RecordUpdate(record, record) for record in cache.async_pop_evicted()])
+        if not cache._evicted:
+            return
+        evicted = cache.async_pop_evicted()
+        if evicted:
+            self.async_updates(now, [RecordUpdate(record, record) for record in evicted])
+            self.async_updates_complete(False)
