@@ -1773,9 +1773,7 @@ async def test_query_scheduler_heap_drops_cancelled_entries(aiozc: AsyncZeroconf
     zc = aiozc.zeroconf
     await zc.async_wait_for_start()
     type_ = "_http._tcp.local."
-    scheduler = _services_browser.QueryScheduler(
-        zc, {type_}, None, 0, True, const._BROWSER_TIME, (0, 0), None
-    )
+    scheduler = _http_scheduler(zc)
     now = current_time_millis()
     for i in range(1000):
         pointer = r.DNSPointer(
@@ -1796,9 +1794,7 @@ async def test_query_scheduler_heap_compacts_on_cancel(aiozc: AsyncZeroconf) -> 
     zc = aiozc.zeroconf
     await zc.async_wait_for_start()
     type_ = "_http._tcp.local."
-    scheduler = _services_browser.QueryScheduler(
-        zc, {type_}, None, 0, True, const._BROWSER_TIME, (0, 0), None
-    )
+    scheduler = _http_scheduler(zc)
     pointers = [
         r.DNSPointer(type_, const._TYPE_PTR, const._CLASS_IN, 4500, f"x{i}.{type_}") for i in range(1000)
     ]
@@ -1840,9 +1836,7 @@ async def test_query_scheduler_keys_aliases_case_insensitively(aiozc: AsyncZeroc
     zc = aiozc.zeroconf
     await zc.async_wait_for_start()
     type_ = "_http._tcp.local."
-    scheduler = _services_browser.QueryScheduler(
-        zc, {type_}, None, 0, True, const._BROWSER_TIME, (0, 0), None
-    )
+    scheduler = _http_scheduler(zc)
     now = current_time_millis()
     for i, alias in enumerate((f"x.{type_}", f"X.{type_}", f"x.{type_.upper()}")):
         scheduler.reschedule_ptr_first_refresh(
@@ -2173,3 +2167,96 @@ async def test_browser_address_updates_keep_mixed_case_type_spelling(aiozc: Asyn
     await asyncio.sleep(0)
     assert events == [(type_, name, ServiceStateChange.Updated)]
     await browser.async_cancel()
+
+
+def _http_scheduler(zc: Zeroconf, delay: int = const._BROWSER_TIME) -> _services_browser.QueryScheduler:
+    """Return a QueryScheduler for _http._tcp.local. with no startup delay."""
+    return _services_browser.QueryScheduler(zc, {"_http._tcp.local."}, None, 0, True, delay, (0, 0), None)
+
+
+def _http_ptr(alias: str, ttl: int, created: float | None = None) -> r.DNSPointer:
+    return r.DNSPointer("_http._tcp.local.", const._TYPE_PTR, const._CLASS_IN, ttl, alias, created=created)
+
+
+def _ready_handles(loop: asyncio.AbstractEventLoop) -> list[asyncio.TimerHandle]:
+    """Return the live timer handles that run a QueryScheduler's ready queries."""
+    return [
+        handle
+        for handle in loop._scheduled  # type: ignore[attr-defined]
+        if not handle.cancelled() and getattr(handle._callback, "__name__", "") == "_process_ready_types"
+    ]
+
+
+def _ready_runs(loop: asyncio.AbstractEventLoop) -> list[float]:
+    """Return when each live QueryScheduler ready run is armed for."""
+    return [handle.when() for handle in _ready_handles(loop)]
+
+
+def _finish_startup(
+    query_scheduler: _services_browser.QueryScheduler, loop: asyncio.AbstractEventLoop
+) -> None:
+    """Run the startup queries, then cancel the ready run they arm so the test drives it."""
+    for _ in range(_services_browser.STARTUP_QUERIES):
+        query_scheduler._process_startup_queries()
+    for handle in _ready_handles(loop):
+        handle.cancel()
+
+
+@pytest.mark.asyncio
+async def test_query_scheduler_advances_timer_for_earlier_refresh(aiozc: AsyncZeroconf) -> None:
+    """An earlier refresh moves the armed run up, but no closer than the query spacing."""
+    delay = const._BROWSER_TIME
+    zc = aiozc.zeroconf
+    await zc.async_wait_for_start()
+    query_scheduler = _http_scheduler(zc, delay)
+    loop = asyncio.get_running_loop()
+
+    with patch.object(zc, "async_send"):
+        query_scheduler.start(loop)
+        query_scheduler.reschedule_ptr_first_refresh(_http_ptr("startup._http._tcp.local.", 120))
+        assert _ready_runs(loop) == []
+
+        _finish_startup(query_scheduler, loop)
+        query_scheduler.cancel_ptr_refresh(_http_ptr("startup._http._tcp.local.", 0))
+        long_ptr = _http_ptr("long._http._tcp.local.", 9000)
+        query_scheduler.reschedule_ptr_first_refresh(long_ptr)
+        now_millis = current_time_millis()
+        query_scheduler._process_ready_types()
+        long_when = long_ptr.get_expiration_time(const._EXPIRE_REFRESH_TIME_PERCENT)
+        assert _ready_runs(loop) == [pytest.approx(millis_to_seconds(long_when))]
+
+        short_ptr = _http_ptr("short._http._tcp.local.", 4500)
+        query_scheduler.reschedule_ptr_first_refresh(short_ptr)
+        short_when = short_ptr.get_expiration_time(const._EXPIRE_REFRESH_TIME_PERCENT)
+        assert _ready_runs(loop) == [pytest.approx(millis_to_seconds(short_when))]
+
+        earliest = [pytest.approx(millis_to_seconds(now_millis + delay), abs=0.1)]
+        query_scheduler.reschedule_ptr_first_refresh(_http_ptr("now._http._tcp.local.", 1))
+        assert _ready_runs(loop) == earliest
+        query_scheduler.reschedule_ptr_first_refresh(_http_ptr("now2._http._tcp.local.", 1))
+        assert _ready_runs(loop) == earliest
+        query_scheduler.stop()
+        assert _ready_runs(loop) == []
+
+
+@pytest.mark.asyncio
+async def test_query_scheduler_arms_timer_for_rescue_before_long_refresh(aiozc: AsyncZeroconf) -> None:
+    """A rescue query pushed while running is armed even when a later refresh heads the heap."""
+    zc = aiozc.zeroconf
+    await zc.async_wait_for_start()
+    query_scheduler = _http_scheduler(zc)
+    loop = asyncio.get_running_loop()
+
+    with patch.object(zc, "async_send"):
+        query_scheduler.start(loop)
+        _finish_startup(query_scheduler, loop)
+        now_millis = current_time_millis()
+        # Refresh already due with 24s of the 120s TTL left: the rescue lands 12s from now.
+        query_scheduler.reschedule_ptr_first_refresh(
+            _http_ptr("short._http._tcp.local.", 120, created=now_millis - 96_000)
+        )
+        query_scheduler.reschedule_ptr_first_refresh(_http_ptr("long._http._tcp.local.", 9000))
+        query_scheduler._process_ready_types()
+        rescue_seconds = millis_to_seconds(now_millis + 12_000)
+        assert _ready_runs(loop) == [pytest.approx(rescue_seconds, abs=0.1)]
+        query_scheduler.stop()

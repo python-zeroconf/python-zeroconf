@@ -76,12 +76,16 @@ cdef class QueryScheduler:
     cdef public dict _next_scheduled_for_alias
     cdef public list _query_heap
     cdef object _next_run
+    cdef double _ready_floor_millis
     cdef double _clock_resolution_millis
     cdef object _question_type
 
     cdef void _schedule_ptr_refresh(self, DNSPointer pointer, double expire_time_millis, double refresh_time_millis)
 
     cdef void _schedule_ptr_query(self, _ScheduledPTRQuery scheduled_query)
+
+    @cython.locals(when_millis=double, head=_ScheduledPTRQuery)
+    cdef void _arm_ready_run(self)
 
     @cython.locals(query_heap_len=Py_ssize_t, query=_ScheduledPTRQuery)
     cdef void _maybe_rebuild_heap(self)
