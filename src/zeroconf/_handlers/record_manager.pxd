@@ -32,7 +32,8 @@ cdef class RecordManager:
         record=DNSRecord,
         answers=cython.list,
         maybe_entry=DNSRecord,
-        rec_update=RecordUpdate
+        rec_update=RecordUpdate,
+        listeners=set
     )
     cpdef void async_updates_from_response(self, DNSIncoming msg)
 
@@ -46,5 +47,5 @@ cdef class RecordManager:
     @cython.locals(question=DNSQuestion, record=DNSRecord)
     cdef void _async_update_matching_records(self, RecordUpdateListener listener, cython.list questions)
 
-    @cython.locals(cache=DNSCache, record=DNSRecord, evicted=list, store=dict)
-    cdef void _async_updates_evicted(self, double now)
+    @cython.locals(cache=DNSCache, record=DNSRecord, evicted=list, store=dict, current=set, listener=RecordUpdateListener)
+    cdef void _async_updates_evicted(self, double now, set listeners)

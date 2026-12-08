@@ -630,6 +630,32 @@ def test_record_manager_reports_evictions_the_cache_no_longer_holds() -> None:
     assert "fill-0.local." in zc.cache.cache
 
 
+def test_record_manager_sends_evictions_only_to_listeners_registered_throughout() -> None:
+    """Listeners added or removed by the completion callbacks do not get the eviction batch."""
+    zc = unittest.mock.Mock(cache=r.DNSCache())
+    manager = RecordManager(zc)
+    late = _CapturingListener()
+    gone = _CapturingListener()
+
+    class _Registering(_CapturingListener):
+        def async_update_records_complete(self) -> None:
+            manager.listeners.add(late)
+            manager.listeners.discard(gone)
+
+    early = _Registering()
+    manager.listeners.update((early, gone))
+    now = r.current_time_millis()
+    _fill_to_cap(zc.cache, now)
+
+    out = r.DNSOutgoing(const._FLAGS_QR_RESPONSE)
+    out.add_answer_at_time(_addr("trigger.local.", 0xFFFF, created=now), 0)
+    manager.async_updates_from_response(r.DNSIncoming(out.packets()[0]))
+
+    assert [update.new.name for update in early.batches[-1]] == ["fill-0.local."]
+    assert late.batches == []
+    assert len(gone.batches) == 1
+
+
 def test_cache_dnsnsec_at_cap_evicts_prior_record() -> None:
     """A single DNSNsec arriving at the cap evicts one prior record and stays reachable."""
     cache = r.DNSCache()

@@ -170,10 +170,12 @@ class RecordManager:
         # because the data was not yet populated.
         if removes:
             cache.async_remove_records(removes)
+        # Completion callbacks may register listeners that never saw the evicted records.
+        listeners = self.listeners.copy() if self._evicted else None
         if updates:
             self.async_updates_complete(new)
-        if self._evicted:
-            self._async_updates_evicted(now)
+        if listeners is not None:
+            self._async_updates_evicted(now, listeners)
 
     def _async_merge_address(self, record: DNSAddress) -> DNSAddress | None:
         """Return the cached copy of the AAAA, keeping one per address and preferring a scoped one."""
@@ -206,8 +208,8 @@ class RecordManager:
         listener.async_update_records_complete()
         self.zc.async_notify_all()
 
-    def _async_updates_evicted(self, now: _float) -> None:
-        """Notify listeners, as a separate batch, of evicted records the cache no longer holds."""
+    def _async_updates_evicted(self, now: _float, listeners: set) -> None:
+        """Notify ``listeners`` still registered, as their own batch, of evicted records the cache dropped."""
         cache = self.cache
         evicted = self._evicted
         self._evicted = []
@@ -221,5 +223,10 @@ class RecordManager:
             record._set_created_ttl(record.created, 0)
             updates.append(RecordUpdate(record, record))
         # Never empty: the last record evicted by a response is not re-added after it.
-        self.async_updates(now, updates)
-        self.async_updates_complete(False)
+        current = self.listeners
+        for listener in listeners:
+            if listener in current:
+                listener.async_update_records(self.zc, now, updates)
+        for listener in listeners:
+            if listener in current:
+                listener.async_update_records_complete()

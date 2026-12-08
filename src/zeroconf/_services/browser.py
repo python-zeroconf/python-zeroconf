@@ -379,6 +379,7 @@ class QueryScheduler:
         scheduled = self._next_scheduled_for_alias.pop(pointer.alias_key, None)
         if scheduled:
             scheduled.cancelled = True
+            self._maybe_rebuild_heap()
 
     def reschedule_ptr_first_refresh(self, pointer: DNSPointer) -> None:
         """Reschedule a query for a pointer."""

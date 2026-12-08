@@ -1785,6 +1785,27 @@ async def test_query_scheduler_heap_drops_cancelled_entries(aiozc: AsyncZeroconf
 
 
 @pytest.mark.asyncio
+async def test_query_scheduler_heap_compacts_on_cancel(aiozc: AsyncZeroconf) -> None:
+    """Cancelling many refreshes compacts the query heap without a later push."""
+    zc = aiozc.zeroconf
+    await zc.async_wait_for_start()
+    type_ = "_http._tcp.local."
+    scheduler = _services_browser.QueryScheduler(
+        zc, {type_}, None, 0, True, const._BROWSER_TIME, (0, 0), None
+    )
+    pointers = [
+        r.DNSPointer(type_, const._TYPE_PTR, const._CLASS_IN, 4500, f"x{i}.{type_}") for i in range(1000)
+    ]
+    for pointer in pointers:
+        scheduler.reschedule_ptr_first_refresh(pointer)
+    for pointer in pointers:
+        scheduler.cancel_ptr_refresh(pointer)
+
+    assert len(scheduler._query_heap) <= 100
+    assert scheduler._next_scheduled_for_alias == {}
+
+
+@pytest.mark.asyncio
 async def test_browser_reports_removed_for_ptr_added_and_evicted_in_one_response(
     aiozc: AsyncZeroconf,
 ) -> None:
