@@ -209,7 +209,7 @@ class RecordManager:
         self.zc.async_notify_all()
 
     def _async_updates_evicted(self, now: _float, listeners: set) -> None:
-        """Notify ``listeners`` still registered, as their own batch, of evicted records the cache dropped."""
+        """Send evicted records no longer cached to ``listeners`` still registered, as their own batch."""
         cache = self.cache
         evicted = self._evicted
         self._evicted = []

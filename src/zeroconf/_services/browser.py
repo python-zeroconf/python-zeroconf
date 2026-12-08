@@ -634,7 +634,8 @@ class _ServiceBrowserBase(RecordUpdateListener):
     def async_update_records(self, zc: Zeroconf, now: float_, records: list[RecordUpdate_]) -> None:
         """Handle record updates for the browsed types inside the event loop."""
         # Resolve any removals a subclass's async_update_records_complete left behind.
-        self._async_resolve_subtype_removals()
+        if self._subtype_removals:
+            self._async_resolve_subtype_removals()
         for record_update in records:
             record = record_update.new
             old_record = record_update.old
@@ -697,7 +698,8 @@ class _ServiceBrowserBase(RecordUpdateListener):
 
         This method is expected to be overridden by subclasses.
         """
-        self._async_resolve_subtype_removals()
+        if self._subtype_removals:
+            self._async_resolve_subtype_removals()
         for pending in self._pending_handlers.items():
             self._fire_service_state_changed_event(pending)
         self._pending_handlers.clear()
@@ -717,8 +719,6 @@ class _ServiceBrowserBase(RecordUpdateListener):
 
     def _async_resolve_subtype_removals(self) -> None:
         """Keep services whose base PTR is still cached after a subtype PTR went away; remove the rest."""
-        if not self._subtype_removals:
-            return
         removals = self._subtype_removals
         self._subtype_removals = []
         now = current_time_millis()
@@ -844,7 +844,8 @@ class ServiceBrowser(_ServiceBrowserBase, threading.Thread):
 
         This method will be run in the event loop.
         """
-        self._async_resolve_subtype_removals()
+        if self._subtype_removals:
+            self._async_resolve_subtype_removals()
         for pending in self._pending_handlers.items():
             self.queue.put(pending)
         self._pending_handlers.clear()

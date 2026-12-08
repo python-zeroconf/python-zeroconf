@@ -12,6 +12,8 @@ import zeroconf as r
 from zeroconf import const
 from zeroconf._handlers.record_manager import RecordManager
 
+from . import mock_incoming_msg
+
 log = logging.getLogger("zeroconf")
 original_logging_level = logging.NOTSET
 
@@ -619,10 +621,14 @@ def test_record_manager_reports_evictions_the_cache_no_longer_holds() -> None:
     now = r.current_time_millis()
     _fill_to_cap(zc.cache, now)
 
-    out = r.DNSOutgoing(const._FLAGS_QR_RESPONSE)
-    out.add_answer_at_time(_addr("trigger.local.", 0xFFFF, created=now), 0)
-    out.add_answer_at_time(_addr("fill-0.local.", 0, ttl=2_000_000, created=now), 0)
-    manager.async_updates_from_response(r.DNSIncoming(out.packets()[0]))
+    manager.async_updates_from_response(
+        mock_incoming_msg(
+            [
+                _addr("trigger.local.", 0xFFFF, created=now),
+                _addr("fill-0.local.", 0, ttl=2_000_000, created=now),
+            ]
+        )
+    )
 
     evicted_batch = listener.batches[-1]
     assert [update.new.name for update in evicted_batch] == ["trigger.local."]
@@ -647,9 +653,7 @@ def test_record_manager_sends_evictions_only_to_listeners_registered_throughout(
     now = r.current_time_millis()
     _fill_to_cap(zc.cache, now)
 
-    out = r.DNSOutgoing(const._FLAGS_QR_RESPONSE)
-    out.add_answer_at_time(_addr("trigger.local.", 0xFFFF, created=now), 0)
-    manager.async_updates_from_response(r.DNSIncoming(out.packets()[0]))
+    manager.async_updates_from_response(mock_incoming_msg([_addr("trigger.local.", 0xFFFF, created=now)]))
 
     assert [update.new.name for update in early.batches[-1]] == ["fill-0.local."]
     assert late.batches == []
