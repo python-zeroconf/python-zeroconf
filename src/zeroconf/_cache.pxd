@@ -88,7 +88,7 @@ cdef class DNSCache:
     @cython.locals(entries=dict)
     cpdef list entries_with_server(self, str server)
 
-    @cython.locals(record=DNSRecord, now=double)
+    @cython.locals(record=DNSRecord, now=double, alias_key=str)
     cpdef current_entry_with_name_and_alias(self, str name, str alias)
 
     cpdef void _async_set_created_ttl(
