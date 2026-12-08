@@ -1726,6 +1726,17 @@ def test_service_browser_aaaa_scope_variant_does_not_trigger_update(zc: Zeroconf
         browser.cancel()
 
 
+def _flood_ptrs(zc: Zeroconf, type_: str, count: int) -> None:
+    """Feed ``count`` distinct long-lived PTRs for ``type_`` through the record manager."""
+    out = r.DNSOutgoing(const._FLAGS_QR_RESPONSE)
+    for i in range(count):
+        out.add_answer_at_time(
+            r.DNSPointer(type_, const._TYPE_PTR, const._CLASS_IN, 2_000_000_000, f"i{i:06d}.{type_}"), 0
+        )
+    for packet in out.packets():
+        zc.record_manager.async_updates_from_response(r.DNSIncoming(packet))
+
+
 @pytest.mark.asyncio
 async def test_browser_cancels_refresh_for_records_evicted_by_cache_cap(aiozc: AsyncZeroconf) -> None:
     """PTRs evicted by the cache size cap are reported removed and leave the query scheduler."""
@@ -1740,13 +1751,7 @@ async def test_browser_cancels_refresh_for_records_evicted_by_cache_cap(aiozc: A
 
     browser = AsyncServiceBrowser(zc, type_, handlers=[on_change])
     overflow = 100
-    out = r.DNSOutgoing(const._FLAGS_QR_RESPONSE)
-    for i in range(const._MAX_CACHE_RECORDS + overflow):
-        out.add_answer_at_time(
-            r.DNSPointer(type_, const._TYPE_PTR, const._CLASS_IN, 2_000_000_000, f"i{i:06d}.{type_}"), 0
-        )
-    for packet in out.packets():
-        zc.record_manager.async_updates_from_response(r.DNSIncoming(packet))
+    _flood_ptrs(zc, type_, const._MAX_CACHE_RECORDS + overflow)
     await asyncio.sleep(0)
 
     scheduler = browser.query_scheduler
@@ -1793,25 +1798,15 @@ async def test_browser_reports_removed_for_ptr_added_and_evicted_in_one_response
         events.append((name, state_change))
 
     browser = AsyncServiceBrowser(zc, type_, handlers=[on_change])
-    fill = r.DNSOutgoing(const._FLAGS_QR_RESPONSE)
-    for i in range(const._MAX_CACHE_RECORDS):
-        fill.add_answer_at_time(
-            r.DNSPointer(
-                "_other._tcp.local.",
-                const._TYPE_PTR,
-                const._CLASS_IN,
-                2_000_000_000,
-                f"f{i}._other._tcp.local.",
-            ),
-            0,
+    _flood_ptrs(zc, "_other._tcp.local.", const._MAX_CACHE_RECORDS)
+    zc.record_manager.async_updates_from_response(
+        mock_incoming_msg(
+            [
+                r.DNSPointer(type_, const._TYPE_PTR, const._CLASS_IN, 1200, f"a.{type_}"),
+                r.DNSPointer(type_, const._TYPE_PTR, const._CLASS_IN, 1300, f"b.{type_}"),
+            ]
         )
-    for packet in fill.packets():
-        zc.record_manager.async_updates_from_response(r.DNSIncoming(packet))
-
-    out = r.DNSOutgoing(const._FLAGS_QR_RESPONSE)
-    out.add_answer_at_time(r.DNSPointer(type_, const._TYPE_PTR, const._CLASS_IN, 1200, f"a.{type_}"), 0)
-    out.add_answer_at_time(r.DNSPointer(type_, const._TYPE_PTR, const._CLASS_IN, 1300, f"b.{type_}"), 0)
-    zc.record_manager.async_updates_from_response(r.DNSIncoming(out.packets()[0]))
+    )
     await asyncio.sleep(0)
 
     assert [state for name, state in events if name == f"a.{type_}"][-1] is ServiceStateChange.Removed

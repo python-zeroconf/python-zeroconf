@@ -10,6 +10,7 @@ import pytest
 
 import zeroconf as r
 from zeroconf import const
+from zeroconf._handlers.record_manager import RecordManager
 
 log = logging.getLogger("zeroconf")
 original_logging_level = logging.NOTSET
@@ -583,57 +584,50 @@ def test_cache_eviction_victim_shares_key_with_new_record() -> None:
     assert total == cache._total_records
 
 
-def test_cache_eviction_reports_evicted_records_as_expired() -> None:
-    """Records evicted by the size cap are returned once by async_pop_evicted, marked expired."""
-    cache = r.DNSCache()
-    now = r.current_time_millis()
+def _fill_to_cap(cache: r.DNSCache, now: float) -> None:
+    """Fill the cache to its cap with long-lived A records, oldest first."""
     cache.async_add_records(
         _addr(f"fill-{i}.local.", i, ttl=2_000_000, created=now + i) for i in range(const._MAX_CACHE_RECORDS)
     )
-    assert cache.async_pop_evicted() == []
 
-    cache.async_add_records([_addr("trigger.local.", 0xFFFF, created=now)])
-    evicted = cache.async_pop_evicted()
+
+def test_cache_eviction_appends_to_evicted_sink() -> None:
+    """Records evicted by the size cap are appended to the caller's list."""
+    cache = r.DNSCache()
+    now = r.current_time_millis()
+    evicted: list[r.DNSRecord] = []
+    _fill_to_cap(cache, now)
+    cache.async_add_records([_addr("trigger.local.", 0xFFFF, created=now)], evicted)
+
     assert [record.name for record in evicted] == ["fill-0.local."]
-    assert evicted[0].is_expired(now)
-    assert cache.async_pop_evicted() == []
 
 
-def test_cache_expire_reports_undrained_evictions() -> None:
-    """Evictions nobody drained are returned by the next async_expire."""
-    cache = r.DNSCache()
+class _CapturingListener(r.RecordUpdateListener):
+    def __init__(self) -> None:
+        self.batches: list[list[r.RecordUpdate]] = []
+
+    def async_update_records(self, zc: r.Zeroconf, now: float, records: list[r.RecordUpdate]) -> None:
+        self.batches.append(records)
+
+
+def test_record_manager_reports_evictions_the_cache_no_longer_holds() -> None:
+    """Evictions are sent as their own expired batch, skipping records re-added by the same response."""
+    zc = unittest.mock.Mock(cache=r.DNSCache())
+    manager = RecordManager(zc)
+    listener = _CapturingListener()
+    manager.listeners.add(listener)
     now = r.current_time_millis()
-    cache.async_add_records(
-        _addr(f"fill-{i}.local.", i, ttl=2_000_000, created=now + i) for i in range(const._MAX_CACHE_RECORDS)
-    )
-    cache.async_add_records([_addr("trigger.local.", 0xFFFF, created=now)])
+    _fill_to_cap(zc.cache, now)
 
-    assert [record.name for record in cache.async_expire(now)] == ["fill-0.local."]
-    assert cache._evicted == []
-    assert cache._total_records == const._MAX_CACHE_RECORDS
+    out = r.DNSOutgoing(const._FLAGS_QR_RESPONSE)
+    out.add_answer_at_time(_addr("trigger.local.", 0xFFFF, created=now), 0)
+    out.add_answer_at_time(_addr("fill-0.local.", 0, ttl=2_000_000, created=now), 0)
+    manager.async_updates_from_response(r.DNSIncoming(out.packets()[0]))
 
-
-def test_cache_eviction_not_reported_for_re_added_record() -> None:
-    """A record evicted and then re-added before the drain is not reported as evicted."""
-    cache = r.DNSCache()
-    now = r.current_time_millis()
-    cache.async_add_records(
-        _addr(f"fill-{i}.local.", i, ttl=2_000_000, created=now + i) for i in range(const._MAX_CACHE_RECORDS)
-    )
-    cache.async_add_records([_addr("trigger.local.", 0xFFFF, created=now)])
-    cache.async_add_records([_addr("fill-0.local.", 0, ttl=2_000_000, created=now + 1)])
-
-    assert [record.name for record in cache.async_pop_evicted()] == ["trigger.local."]
-
-
-def test_cache_eviction_queue_is_bounded() -> None:
-    """Undrained evictions from direct adds are capped at the cache size."""
-    cache = r.DNSCache()
-    now = r.current_time_millis()
-    total = const._MAX_CACHE_RECORDS * 2 + 100
-    cache.async_add_records(_addr(f"flood-{i}.local.", i, created=now + i) for i in range(total))
-
-    assert len(cache._evicted) == const._MAX_CACHE_RECORDS
+    evicted_batch = listener.batches[-1]
+    assert [update.new.name for update in evicted_batch] == ["trigger.local."]
+    assert evicted_batch[0].new.is_expired(r.current_time_millis())
+    assert "fill-0.local." in zc.cache.cache
 
 
 def test_cache_dnsnsec_at_cap_evicts_prior_record() -> None:

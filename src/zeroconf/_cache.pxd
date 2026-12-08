@@ -33,12 +33,8 @@ cdef class DNSCache:
     cdef public list _expire_heap
     cdef public dict _expirations
     cdef public unsigned int _total_records
-    cdef public list _evicted
 
-    cpdef bint async_add_records(self, object entries)
-
-    @cython.locals(record=DNSRecord, store=cython.dict, evicted=list)
-    cpdef list async_pop_evicted(self)
+    cpdef bint async_add_records(self, object entries, list evicted=*)
 
     cpdef void async_remove_records(self, object entries)
 
@@ -72,10 +68,10 @@ cdef class DNSCache:
         new=bint,
         is_new=bint
     )
-    cdef bint _async_add(self, DNSRecord record)
+    cdef bint _async_add(self, DNSRecord record, list evicted)
 
     @cython.locals(record=DNSRecord, when_record=tuple)
-    cdef void _async_evict_oldest(self)
+    cdef void _async_evict_oldest(self, list evicted)
 
     @cython.locals(expire_heap_len="unsigned int")
     cdef void _maybe_rebuild_heap(self)
