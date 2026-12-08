@@ -106,6 +106,8 @@ cdef class QueryScheduler:
 cdef class _ServiceBrowserBase(RecordUpdateListener):
 
     cdef public cython.set types
+    cdef dict _types_by_key
+    cdef set _type_keys
     cdef public object zc
     cdef DNSCache _cache
     cdef object _loop
@@ -117,7 +119,7 @@ cdef class _ServiceBrowserBase(RecordUpdateListener):
 
     cpdef void _enqueue_callback(self, object state_change, object type_, object name)
 
-    @cython.locals(record_update=RecordUpdate, record=DNSRecord, cache=DNSCache, service=DNSRecord, pointer=DNSPointer)
+    @cython.locals(record_update=RecordUpdate, record=DNSRecord, cache=DNSCache, service=DNSRecord, pointer=DNSPointer, remaining=DNSPointer)
     cpdef void async_update_records(self, object zc, double now, cython.list records)
 
     cpdef cython.list _names_matching_types(self, object types)

@@ -561,6 +561,8 @@ class _ServiceBrowserBase(RecordUpdateListener):
         "_pending_handlers",
         "_query_sender_task",
         "_service_state_changed",
+        "_type_keys",
+        "_types_by_key",
         "done",
         "query_scheduler",
         "types",
@@ -589,6 +591,12 @@ class _ServiceBrowserBase(RecordUpdateListener):
         for check_type_ in self.types:
             # Will generate BadTypeInNameException on a bad name
             service_type_name(check_type_, strict=False)
+        # DNS names compare case-insensitively (RFC 6762 §16); callbacks keep the caller's
+        # spelling, mapped only for types that are not already lowercase.
+        self._type_keys: set[str] = {type_.lower() for type_ in self.types}
+        self._types_by_key: dict[str, str] = {
+            type_.lower(): type_ for type_ in self.types if type_ != type_.lower()
+        }
         self.zc = zc
         self._cache = zc.cache
         assert zc.loop is not None
@@ -636,11 +644,22 @@ class _ServiceBrowserBase(RecordUpdateListener):
                 if TYPE_CHECKING:
                     record = cast(DNSPointer, record)
                 pointer = record
-                for type_ in self.types.intersection(cached_possible_types(pointer.name)):
+                for type_key in self._type_keys.intersection(cached_possible_types(pointer.key)):
+                    type_ = self._types_by_key.get(type_key, type_key) if self._types_by_key else type_key
                     if old_record is None:
                         self._enqueue_callback(SERVICE_STATE_CHANGE_ADDED, type_, pointer.alias)
                         self.query_scheduler.reschedule_ptr_first_refresh(pointer)
                     elif pointer.is_expired(now):
+                        # A subtype PTR going away leaves the service up while its base PTR is cached.
+                        if type_key != pointer.key:
+                            remaining = self._cache.async_get_unique(
+                                DNSPointer(type_key, _TYPE_PTR, _CLASS_IN, 0, pointer.alias)
+                            )
+                            if remaining is not None and not remaining.is_expired(now):
+                                if TYPE_CHECKING:
+                                    remaining = cast(DNSPointer, remaining)
+                                self.query_scheduler.reschedule_ptr_first_refresh(remaining)
+                                continue
                         self._enqueue_callback(SERVICE_STATE_CHANGE_REMOVED, type_, pointer.alias)
                         self.query_scheduler.cancel_ptr_refresh(pointer)
                     else:

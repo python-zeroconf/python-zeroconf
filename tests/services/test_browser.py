@@ -1832,3 +1832,85 @@ async def test_query_scheduler_keys_aliases_case_insensitively(aiozc: AsyncZeroc
 
     scheduler.cancel_ptr_refresh(r.DNSPointer(type_, const._TYPE_PTR, const._CLASS_IN, 0, f"X.{type_}"))
     assert scheduler._next_scheduled_for_alias == {}
+
+
+async def _start_browser(
+    aiozc: AsyncZeroconf, type_: str
+) -> tuple[Zeroconf, AsyncServiceBrowser, list[tuple[str, str, ServiceStateChange]]]:
+    """Start a browser for ``type_`` that records (service_type, name, state_change) events."""
+    zc = aiozc.zeroconf
+    await zc.async_wait_for_start()
+    events: list[tuple[str, str, ServiceStateChange]] = []
+
+    def on_change(zeroconf, service_type, name, state_change):
+        events.append((service_type, name, state_change))
+
+    return zc, AsyncServiceBrowser(zc, type_, handlers=[on_change]), events
+
+
+@pytest.mark.asyncio
+async def test_browser_matches_ptr_owner_names_case_insensitively(aiozc: AsyncZeroconf) -> None:
+    """A PTR whose owner name differs only in case is matched, removed and unscheduled."""
+    type_ = "_http._tcp.local."
+    alias = f"x.{type_}"
+    zc, browser, events = await _start_browser(aiozc, type_)
+    upper = "_HTTP._TCP.local."
+    zc.record_manager.async_updates_from_response(
+        mock_incoming_msg([r.DNSPointer(upper, const._TYPE_PTR, const._CLASS_IN, 4500, alias)])
+    )
+    await asyncio.sleep(0)
+    assert events == [(type_, alias, ServiceStateChange.Added)]
+    assert alias in browser.query_scheduler._next_scheduled_for_alias
+
+    zc.record_manager.async_updates_from_response(
+        mock_incoming_msg([r.DNSPointer(upper, const._TYPE_PTR, const._CLASS_IN, 0, alias)])
+    )
+    await asyncio.sleep(0)
+    assert events[-1] == (type_, alias, ServiceStateChange.Removed)
+    assert browser.query_scheduler._next_scheduled_for_alias == {}
+    await browser.async_cancel()
+
+
+@pytest.mark.asyncio
+async def test_browser_keeps_service_when_only_subtype_ptr_goes_away(aiozc: AsyncZeroconf) -> None:
+    """Removing a subtype PTR keeps the service while its base PTR is still cached."""
+    type_ = "_http._tcp.local."
+    subtype = f"_printer._sub.{type_}"
+    alias = f"x.{type_}"
+    zc, browser, events = await _start_browser(aiozc, type_)
+    zc.record_manager.async_updates_from_response(
+        mock_incoming_msg(
+            [
+                r.DNSPointer(type_, const._TYPE_PTR, const._CLASS_IN, 4500, alias),
+                r.DNSPointer(subtype, const._TYPE_PTR, const._CLASS_IN, 4500, alias),
+            ]
+        )
+    )
+    zc.record_manager.async_updates_from_response(
+        mock_incoming_msg([r.DNSPointer(subtype, const._TYPE_PTR, const._CLASS_IN, 0, alias)])
+    )
+    await asyncio.sleep(0)
+    assert (type_, alias, ServiceStateChange.Removed) not in events
+    assert alias in browser.query_scheduler._next_scheduled_for_alias
+
+    zc.record_manager.async_updates_from_response(
+        mock_incoming_msg([r.DNSPointer(type_, const._TYPE_PTR, const._CLASS_IN, 0, alias)])
+    )
+    await asyncio.sleep(0)
+    assert events[-1] == (type_, alias, ServiceStateChange.Removed)
+    assert browser.query_scheduler._next_scheduled_for_alias == {}
+    await browser.async_cancel()
+
+
+@pytest.mark.asyncio
+async def test_browser_callbacks_keep_mixed_case_type_spelling(aiozc: AsyncZeroconf) -> None:
+    """A browser created with a mixed-case type reports events under that spelling."""
+    type_ = "_Http._tcp.local."
+    alias = "x._http._tcp.local."
+    zc, browser, events = await _start_browser(aiozc, type_)
+    zc.record_manager.async_updates_from_response(
+        mock_incoming_msg([r.DNSPointer("_http._tcp.local.", const._TYPE_PTR, const._CLASS_IN, 4500, alias)])
+    )
+    await asyncio.sleep(0)
+    assert events == [(type_, alias, ServiceStateChange.Added)]
+    await browser.async_cancel()
