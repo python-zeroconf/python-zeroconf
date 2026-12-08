@@ -2124,15 +2124,12 @@ async def test_browser_drops_refresh_when_response_says_goodbye_and_resends_ptr(
 
 @pytest.mark.asyncio
 async def test_async_browser_fires_each_event_once_when_a_handler_raises(aiozc: AsyncZeroconf) -> None:
-    """Events are neither refired nor dropped when a handler raises partway through a batch."""
+    """Events fired before a handler raised are not refired, and unfired ones are still delivered."""
     type_ = "_http._tcp.local."
     zc, browser, events = await _start_browser(aiozc, type_)
-    calls = 0
 
-    def raise_on_second(zeroconf, service_type, name, state_change):
-        nonlocal calls
-        calls += 1
-        if calls == 2:
+    def raise_on_second(**_: object) -> None:
+        if len(events) == 2:
             raise RuntimeError
 
     browser.service_state_changed.register_handler(raise_on_second)
