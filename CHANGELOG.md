@@ -2,6 +2,35 @@
 
 <!-- version list -->
 
+## v0.154.1 (2026-12-08)
+
+### Bug Fixes
+
+- Advance the browser query timer when a refresh is due before it
+  ([#1956](https://github.com/python-zeroconf/python-zeroconf/pull/1956),
+  [`7bf5aab`](https://github.com/python-zeroconf/python-zeroconf/commit/7bf5aab500d968b9f2853bb9f9b55fb663c2a7ba))
+
+- Bound the service browser query scheduler under PTR floods
+  ([#1953](https://github.com/python-zeroconf/python-zeroconf/pull/1953),
+  [`0e58872`](https://github.com/python-zeroconf/python-zeroconf/commit/0e58872bd905416150de63f88c83e0bc92d0fd75))
+
+- Fire Updated when a flushed record is answered again before cleanup
+  ([#1959](https://github.com/python-zeroconf/python-zeroconf/pull/1959),
+  [`7a5cb20`](https://github.com/python-zeroconf/python-zeroconf/commit/7a5cb20627d907750949810f6adb83924f5cb020))
+
+- Limit decoded nsec type bitmaps to window 0
+  ([#1954](https://github.com/python-zeroconf/python-zeroconf/pull/1954),
+  [`c43aa11`](https://github.com/python-zeroconf/python-zeroconf/commit/c43aa11a2af2ad517761ab90d11b3d9a2126f752))
+
+- Match browsed types case-insensitively for service updates
+  ([#1955](https://github.com/python-zeroconf/python-zeroconf/pull/1955),
+  [`aff31da`](https://github.com/python-zeroconf/python-zeroconf/commit/aff31da27f2e3d76567bfef7174125b5da18bd05))
+
+- Treat a peer's ptr differing only in case as a name conflict when probing
+  ([#1957](https://github.com/python-zeroconf/python-zeroconf/pull/1957),
+  [`f4d3e30`](https://github.com/python-zeroconf/python-zeroconf/commit/f4d3e30d9ab3d7b352a54efb9d402e256668c205))
+
+
 ## v0.154.0 (2026-11-06)
 
 ### Features
