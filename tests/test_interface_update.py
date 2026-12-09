@@ -731,6 +731,104 @@ async def test_update_interfaces_rebuild_rejoin_failure_warns(
 
 
 @pytest.mark.asyncio
+async def test_update_interfaces_retries_failed_rejoin_on_later_rescans(aiozc: AsyncZeroconf) -> None:
+    """A re-join that failed on a rebuild is retried, and reported, on each later rescan."""
+    engine = aiozc.zeroconf.engine
+    await aiozc.zeroconf.async_wait_for_start()
+    v6 = (("fe80::1", 0, 0), 1)
+    new_listen_sock = Mock()
+    new_listen_sock.family = socket.AF_INET6
+    # Dual-stack, so rescanning the same set needs no second rebuild.
+    new_listen_sock.getsockopt.return_value = 0
+
+    async def fake_wrap(sock: object, is_sender: bool) -> _WrappedTransport:
+        if is_sender:
+            wrapped = _make_wrapped(("fe80::1", 5353, 0, 0), is_ipv6=True, transport=Mock())
+            engine.senders.append(wrapped)
+        else:
+            wrapped = _WrappedTransport(
+                transport=cast("asyncio.DatagramTransport", Mock()),
+                is_ipv6=True,
+                sock=cast("socket.socket", new_listen_sock),
+                fileno=0,
+                sock_name=("::", 5353, 0, 0),
+                multicast_index=0,
+            )
+            engine.readers.append(wrapped)
+        return wrapped
+
+    with (
+        patch.object(_engine, "normalize_interface_choice", return_value=["127.0.0.1", v6]),
+        patch.object(_engine, "new_listen_socket", return_value=new_listen_sock) as mock_new_listen,
+        patch.object(_engine, "add_interface", return_value=Mock()),
+        patch.object(_engine, "drop_multicast_member"),
+        patch.object(_engine.AsyncEngine, "_async_wrap_socket", new=AsyncMock(side_effect=fake_wrap)),
+    ):
+        with patch.object(_engine, "add_multicast_member", return_value=False):
+            rebuild = await engine.async_update_interfaces(["unused"], IPVersion.All, False)
+            still_failing = await engine.async_update_interfaces(["unused"], IPVersion.All, False)
+        with patch.object(_engine, "add_multicast_member", return_value=True) as mock_add:
+            recovered = await engine.async_update_interfaces(["unused"], IPVersion.All, False)
+            settled = await engine.async_update_interfaces(["unused"], IPVersion.All, False)
+
+    mock_new_listen.assert_called_once()
+    assert rebuild == (True, True, False)
+    # Same set, no rebuild and nothing to add: the kept IPv4 interface is still
+    # not joined on the rebuilt listen socket, so the rescan is not complete.
+    assert still_failing == (True, False, False)
+    # Once the retried join succeeds the rescan is complete, and later rescans
+    # owe no join.
+    assert recovered == (True, False, True)
+    assert settled == (True, False, True)
+    mock_add.assert_called_once_with(new_listen_sock, "127.0.0.1")
+
+
+@pytest.mark.asyncio
+async def test_update_interfaces_drops_failed_rejoin_when_interface_leaves(aiozc: AsyncZeroconf) -> None:
+    """An interface owed a re-join that then leaves the set is no longer retried."""
+    engine = aiozc.zeroconf.engine
+    await aiozc.zeroconf.async_wait_for_start()
+    v6 = (("fe80::1", 0, 0), 1)
+    new_listen_sock = Mock()
+    new_listen_sock.family = socket.AF_INET6
+    new_listen_sock.getsockopt.return_value = 0
+
+    async def fake_wrap(sock: object, is_sender: bool) -> _WrappedTransport:
+        if is_sender:
+            wrapped = _make_wrapped(("fe80::1", 5353, 0, 0), is_ipv6=True, transport=Mock())
+            engine.senders.append(wrapped)
+        else:
+            wrapped = _WrappedTransport(
+                transport=cast("asyncio.DatagramTransport", Mock()),
+                is_ipv6=True,
+                sock=cast("socket.socket", new_listen_sock),
+                fileno=0,
+                sock_name=("::", 5353, 0, 0),
+                multicast_index=0,
+            )
+            engine.readers.append(wrapped)
+        return wrapped
+
+    with (
+        patch.object(_engine, "new_listen_socket", return_value=new_listen_sock),
+        patch.object(_engine, "add_interface", return_value=Mock()),
+        patch.object(_engine, "drop_multicast_member"),
+        patch.object(_engine.AsyncEngine, "_async_wrap_socket", new=AsyncMock(side_effect=fake_wrap)),
+        patch.object(_engine, "add_multicast_member", return_value=False) as mock_add,
+    ):
+        with patch.object(_engine, "normalize_interface_choice", return_value=["127.0.0.1", v6]):
+            rebuild = await engine.async_update_interfaces(["unused"], IPVersion.All, False)
+        mock_add.reset_mock()
+        with patch.object(_engine, "normalize_interface_choice", return_value=[v6]):
+            v6_only = await engine.async_update_interfaces(["unused"], IPVersion.All, False)
+
+    assert rebuild == (True, True, False)
+    # The IPv4 interface owed the join is gone, so nothing is retried or owed.
+    assert v6_only == (True, False, True)
+    mock_add.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_update_interfaces_rebuild_failure_is_noop(
     aiozc: AsyncZeroconf, caplog: pytest.LogCaptureFixture
 ) -> None:

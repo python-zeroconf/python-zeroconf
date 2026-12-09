@@ -102,6 +102,7 @@ class AsyncEngine:
         "_listen_transport",
         "_respond_sockets",
         "_setup_task",
+        "_unjoined",
         "loop",
         "protocols",
         "readers",
@@ -127,6 +128,9 @@ class AsyncEngine:
         self._respond_sockets = respond_sockets
         self._cleanup_timer: asyncio.TimerHandle | None = None
         self._setup_task: asyncio.Task[None] | None = None
+        # Staying interfaces that could not re-join the multicast group on the
+        # current listen socket after a rebuild, retried on every later rescan.
+        self._unjoined: dict[tuple[str, int], str | tuple[tuple[str, int, int], int]] = {}
 
     async def async_update_interfaces(
         self,
@@ -190,6 +194,7 @@ class AsyncEngine:
                 needs_rebuild = True
 
         complete = True
+        rebuilt = False
         if needs_rebuild:
             try:
                 complete = await self._async_rebuild_listen_socket(apple_p2p, desired, current)
@@ -200,6 +205,7 @@ class AsyncEngine:
                 # rather than crash the caller's handler (best-effort contract).
                 log.warning("Skipping interface update; listen socket rebuild failed: %s", exc)
                 return _NOT_APPLIED
+            rebuilt = True
             listen_transport = self._listen_transport
             listen_socket = listen_transport.sock if listen_transport is not None else None
 
@@ -214,6 +220,9 @@ class AsyncEngine:
             # interface never joined (its membership died with the old socket);
             # the leave is then a benign no-op that drop_multicast_member swallows.
             self._async_close_sender(wrapped, listen_socket)
+
+        if not rebuilt:
+            complete = self._async_rejoin_unjoined(listen_socket, desired, current)
 
         added = False
         for bind_address, interface in desired.items():
@@ -368,7 +377,8 @@ class AsyncEngine:
         always covers every desired interface and never needs an immediate
         re-rebuild. Interfaces that are staying are re-joined on the new socket,
         and the old socket is closed (releasing its memberships). Returns
-        whether every staying interface re-joined.
+        whether every staying interface re-joined; the ones that did not are
+        kept in ``_unjoined`` for the next rescan to retry.
         """
         has_v6 = any(isinstance(interface, tuple) for interface in desired.values())
         has_v4 = any(not isinstance(interface, tuple) for interface in desired.values())
@@ -381,14 +391,14 @@ class AsyncEngine:
         new_listen = new_listen_socket(family_version, apple_p2p)
         if new_listen is None:
             raise RuntimeError("Failed to create a listen socket for the new interface family")
-        rejoined = True
+        unjoined: dict[tuple[str, int], str | tuple[tuple[str, int, int], int]] = {}
         try:
             for bind_address, interface in desired.items():
                 # A staying interface that can't re-join on the new socket keeps
                 # its sender but receives only via the shared socket it never
                 # joined; surface that degraded state like _async_add_interface.
                 if bind_address in current and not add_multicast_member(new_listen, interface):
-                    rejoined = False
+                    unjoined[bind_address] = interface
                     self.zc.log_warning_once(
                         f"Interface {interface!r} could not re-join the multicast group "
                         "on the rebuilt listen socket"
@@ -404,10 +414,39 @@ class AsyncEngine:
         old_listen_transport = self._listen_transport
         assert old_listen_transport is not None
         self._listen_transport = new_reader
+        # The old socket's memberships, and any joins still owed on it, end
+        # with it; what is owed now is what the new socket could not join.
+        self._unjoined = unjoined
         old_transport = old_listen_transport.transport
         self._async_remove_transport(old_transport)
         old_transport.close()
-        return rejoined
+        return not unjoined
+
+    def _async_rejoin_unjoined(
+        self,
+        listen_socket: socket.socket | None,
+        desired: dict[tuple[str, int], str | tuple[tuple[str, int, int], int]],
+        current: dict[tuple[str, int], _WrappedTransport],
+    ) -> bool:
+        """Retry the multicast joins a listen socket rebuild could not make.
+
+        A staying interface that failed to re-join keeps its sender, so a later
+        rescan of the same set neither rebuilds nor re-adds it: only this retry
+        joins it, and only its result keeps the rescan from reporting every
+        interface up while that membership is missing. An interface that left
+        the desired set, or whose sender is gone (re-added, and so joined, by
+        the caller), is no longer owed a join. Returns whether none is owed.
+        """
+        unjoined: dict[tuple[str, int], str | tuple[tuple[str, int, int], int]] = {}
+        if listen_socket is not None:
+            for bind_address in self._unjoined:
+                if bind_address not in desired or bind_address not in current:
+                    continue
+                interface = desired[bind_address]
+                if not add_multicast_member(listen_socket, interface):
+                    unjoined[bind_address] = interface
+        self._unjoined = unjoined
+        return not unjoined
 
     def _async_remove_transport(self, transport: asyncio.DatagramTransport) -> None:
         """Drop a transport's protocol/reader/sender wrappers, cancelling its timers."""
