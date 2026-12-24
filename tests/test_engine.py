@@ -85,6 +85,28 @@ async def test_setup_releases_socket_ownership(aiozc: AsyncZeroconf) -> None:
 
 
 @pytest.mark.asyncio
+async def test_cancelled_waiter_does_not_cancel_startup() -> None:
+    """Test cancelling one startup waiter leaves the other waiters running."""
+    ready = asyncio.Event()
+    with patch.object(_engine.AsyncEngine, "_async_create_endpoints", side_effect=ready.wait):
+        aiozc = AsyncZeroconf(interfaces=["127.0.0.1"])
+        try:
+            zc = aiozc.zeroconf
+            first = asyncio.create_task(zc.async_wait_for_start())
+            second = asyncio.create_task(zc.async_wait_for_start())
+            await asyncio.sleep(0)
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+            ready.set()
+            await second
+            assert zc.started
+            await zc.async_wait_for_start()
+        finally:
+            await aiozc.async_close()
+
+
+@pytest.mark.asyncio
 async def test_async_close_propagates_outer_cancellation(aiozc: AsyncZeroconf) -> None:
     """Outer-task cancellation while awaiting setup propagates to the caller."""
     await aiozc.zeroconf.async_wait_for_start()
