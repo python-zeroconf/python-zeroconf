@@ -55,7 +55,7 @@ async def wait_future_or_timeout(future: asyncio.Future[bool | None], timeout: f
     loop = asyncio.get_running_loop()
     handle = loop.call_later(timeout, _set_future_none_if_not_done, future)
     try:
-        await future
+        await asyncio.shield(future)
     except asyncio.CancelledError:
         if (task := asyncio.current_task()) and task.cancelling():
             raise
