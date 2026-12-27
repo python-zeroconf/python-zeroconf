@@ -283,12 +283,8 @@ class ServiceInfo(RecordUpdateListener):
 
         This replaces all currently stored addresses, both IPv4 and IPv6.
         """
-        self._ipv4_addresses.clear()
-        self._ipv6_addresses.clear()
-        self._dns_address_cache = None
-        self._dns_address_nsec_cache = None
-        self._get_address_and_nsec_records_cache = None
-
+        ipv4_addresses: list[ZeroconfIPv4Address] = []
+        ipv6_addresses: list[ZeroconfIPv6Address] = []
         for address in value:
             if len(address) == 16 and self.interface_index is not None:
                 addr = ip_bytes_and_scope_to_address(address, self.interface_index)
@@ -302,11 +298,19 @@ class ServiceInfo(RecordUpdateListener):
             if addr.version == 4:
                 if TYPE_CHECKING:
                     assert isinstance(addr, ZeroconfIPv4Address)
-                self._ipv4_addresses.append(addr)
+                ipv4_addresses.append(addr)
             else:
                 if TYPE_CHECKING:
                     assert isinstance(addr, ZeroconfIPv6Address)
-                self._ipv6_addresses.append(addr)
+                ipv6_addresses.append(addr)
+
+        # Another thread can run while an address is parsed, so the caches
+        # are only cleared once the new addresses are in place.
+        self._ipv4_addresses = ipv4_addresses
+        self._ipv6_addresses = ipv6_addresses
+        self._dns_address_cache = None
+        self._dns_address_nsec_cache = None
+        self._get_address_and_nsec_records_cache = None
 
     @critical_section
     def addresses_by_version(self, version: IPVersion) -> list[bytes]:
