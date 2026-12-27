@@ -172,6 +172,7 @@ class TestDNSCacheAPI(unittest.TestCase):
         assert cache.get(record2) == record2
         assert cache.get(r.DNSEntry("a", const._TYPE_A, const._CLASS_IN)) == record2
         assert cache.get(r.DNSEntry("a", const._TYPE_AAAA, const._CLASS_IN)) == record3
+        assert cache.get(r.DNSEntry("a", const._TYPE_TXT, const._CLASS_IN)) is None
         assert cache.get(r.DNSEntry("notthere", const._TYPE_A, const._CLASS_IN)) is None
 
     def test_get_by_details(self):

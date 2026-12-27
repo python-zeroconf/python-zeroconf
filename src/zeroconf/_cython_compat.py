@@ -20,11 +20,11 @@ _NULL_CONTEXT = nullcontext()
 
 
 @overload
-def critical_section(obj: _CallableT) -> _CallableT: ...
+def critical_section(obj: _CallableT) -> _CallableT: ...  # pragma: no cover
 
 
 @overload
-def critical_section(obj: ServiceInfo) -> AbstractContextManager[None]: ...
+def critical_section(obj: ServiceInfo) -> AbstractContextManager[None]: ...  # pragma: no cover
 
 
 def critical_section(obj: Any) -> Any:
