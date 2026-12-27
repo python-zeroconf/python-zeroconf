@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from heapq import heapify, heappop, heappush
-from typing import cast
+from typing import TypeVar, cast
 
 from ._dns import (
     DNSAddress,
@@ -24,6 +24,12 @@ from ._dns import (
 from ._utils.time import current_time_millis
 from .const import _MAX_CACHE_RECORDS, _ONE_SECOND, _TYPE_PTR
 
+try:
+    from ._cython_compat import critical_section
+except ImportError:  # pragma: no cover
+    # Never reached: Cython only recognises the directive when it is imported from cython.
+    from cython import critical_section  # type: ignore[no-redef]
+
 _UNIQUE_RECORD_TYPES = (DNSAddress, DNSHinfo, DNSPointer, DNSText, DNSService)
 _UniqueRecordsType = DNSAddress | DNSHinfo | DNSPointer | DNSText | DNSService
 _DNSRecordCacheType = dict[str, dict[DNSRecord, DNSRecord]]
@@ -33,10 +39,21 @@ _str = str
 _float = float
 _int = int
 
+_KeyT = TypeVar("_KeyT")
+_ValueT = TypeVar("_ValueT")
+
 # The minimum number of scheduled record expirations before we start cleaning up
 # the expiration heap. This is a performance optimization to avoid cleaning up the
 # heap too often when there are only a few scheduled expirations.
 _MIN_SCHEDULED_RECORD_EXPIRATION = 100
+
+
+@critical_section
+def _get_threadsafe(store: dict[_KeyT, _ValueT], key: _KeyT) -> _ValueT | None:
+    """Look up a key while the event loop may be changing the dict."""
+    # Cython borrows the reference that dict.get returns, so without the
+    # lock the event loop could free the value before it is owned.
+    return store.get(key)
 
 
 def _remove_key(cache: _DNSRecordCacheType, key: _str, record: _DNSRecord) -> None:
@@ -196,20 +213,23 @@ class DNSCache:
         return None
 
     def entries_with_name(self, name: str) -> list[DNSRecord]:
-        if entries := self.cache.get(name.lower()):
+        if entries := _get_threadsafe(self.cache, name.lower()):
             return list(entries.values())
         return []
 
     def entries_with_server(self, server: str) -> list[DNSRecord]:
         """All cached records whose server field matches."""
-        if entries := self.service_cache.get(server.lower()):
+        if entries := _get_threadsafe(self.service_cache, server.lower()):
             return list(entries.values())
         return []
 
     def get(self, entry: DNSEntry) -> DNSRecord | None:
+        records = _get_threadsafe(self.cache, entry.key)
+        if records is None:
+            return None
         if isinstance(entry, _UNIQUE_RECORD_TYPES):
-            return self.cache.get(entry.key, {}).get(entry)
-        for cached_entry in reversed(list(self.cache.get(entry.key, {}).values())):
+            return _get_threadsafe(records, entry)
+        for cached_entry in reversed(list(records.values())):
             if entry.__eq__(cached_entry):
                 return cached_entry
         return None
@@ -217,7 +237,7 @@ class DNSCache:
     def get_all_by_details(self, name: str, type_: _int, class_: _int) -> list[DNSRecord]:
         """Return every cached record carrying this name, type and class."""
         key = name.lower()
-        records = self.cache.get(key)
+        records = _get_threadsafe(self.cache, key)
         if records is None:
             return []
         return [entry for entry in list(records.values()) if type_ == entry.type and class_ == entry.class_]
@@ -235,7 +255,7 @@ class DNSCache:
         Use get_all_by_details instead.
         """
         key = name.lower()
-        records = self.cache.get(key)
+        records = _get_threadsafe(self.cache, key)
         if records is None:
             return None
         for cached_entry in reversed(list(records.values())):

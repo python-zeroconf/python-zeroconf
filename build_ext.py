@@ -64,7 +64,10 @@ def build(setup_kwargs: Any) -> None:
             {
                 "ext_modules": cythonize(
                     EXTENSIONS,
-                    compiler_directives={"language_level": "3"},  # Python 3
+                    compiler_directives={
+                        "language_level": "3",  # Python 3
+                        "freethreading_compatible": True,  # does not turn the GIL on when imported
+                    },
                 ),
                 "cmdclass": {"build_ext": BuildExt},
             }

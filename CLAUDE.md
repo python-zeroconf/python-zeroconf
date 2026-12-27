@@ -163,10 +163,12 @@ mutated from multiple threads without locks; no
   `PERF401`, `PYI032`, `PYI041` ruff ignores exist because Cython
   rejects closures and PEP 604 unions in `cpdef`), and must stay
   free-threading-safe.
-- `compiler_directives = {"language_level": "3"}`. The build
-  pipeline does not currently set `freethreading_compatible`,
-  but the test matrix exercises 3.14t, so any new Cython module
-  needs to keep working there.
+- `compiler_directives` sets `freethreading_compatible`, so importing
+  the extensions leaves the GIL off on 3.14t and 3.15t. Cython locks
+  the generated getter and setter of a `cdef public` attribute, but
+  not `self.x` inside a method. When another thread can replace an
+  object attribute, as with `ServiceInfo`, the methods that use it
+  need `@critical_section` (a no-op on builds with a GIL).
 
 ## Cython gotchas
 

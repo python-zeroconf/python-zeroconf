@@ -3049,3 +3049,19 @@ def test_service_info_accepts_type_and_name_differing_in_case() -> None:
     assert info.instance_name_from_service_info(service_info) == "x"
     with pytest.raises(r.BadTypeInNameException):
         ServiceInfo("_ipp._tcp.local.", "x._http._tcp.local.")
+
+
+def test_addresses_setter_does_not_cache_a_partial_update() -> None:
+    """Records read while the addresses are being replaced are not served afterwards."""
+    type_ = "_test._tcp.local."
+    info = ServiceInfo(type_, f"name.{type_}", 80, server="host.local.", addresses=[b"\x7f\x00\x00\x01"])
+
+    class ReadsWhileIterated(list):
+        def __iter__(self):
+            for address in super().__iter__():
+                assert [record.address for record in info.dns_addresses()] == [b"\x7f\x00\x00\x01"]
+                yield address
+
+    new = [b"\x0a\x00\x00\x01", b"\x0a\x00\x00\x02"]
+    info.addresses = ReadsWhileIterated(new)
+    assert [record.address for record in info.dns_addresses()] == new
