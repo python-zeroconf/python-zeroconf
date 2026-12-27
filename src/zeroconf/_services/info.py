@@ -91,6 +91,12 @@ QM_QUESTION = DNSQuestionType.QM
 
 randint = random.randint
 
+try:
+    from .._cython_compat import critical_section
+except ImportError:  # pragma: no cover
+    # Never reached: Cython only recognises the directive when it is imported from cython.
+    from cython import critical_section  # type: ignore[no-redef]
+
 if TYPE_CHECKING:
     from .._core import Zeroconf
 
@@ -130,6 +136,7 @@ def _type_ends_with(type_: str, suffix: str) -> bool:
     return type_.endswith(suffix) or type_.lower().endswith(suffix.lower())
 
 
+@critical_section
 def instance_name_from_service_info(info: ServiceInfo, strict: bool = True) -> str:
     """Calculate the instance name from the ServiceInfo."""
     # This is kind of funky because of the subtype based tests
@@ -270,6 +277,7 @@ class ServiceInfo(RecordUpdateListener):
         return self.addresses_by_version(IPVersion.V4Only)
 
     @addresses.setter
+    @critical_section
     def addresses(self, value: Sequence[bytes | str]) -> None:
         """Replace the addresses list.
 
@@ -300,6 +308,7 @@ class ServiceInfo(RecordUpdateListener):
                     assert isinstance(addr, ZeroconfIPv6Address)
                 self._ipv6_addresses.append(addr)
 
+    @critical_section
     def addresses_by_version(self, version: IPVersion) -> list[bytes]:
         """List addresses matching IP version.
 
@@ -318,6 +327,7 @@ class ServiceInfo(RecordUpdateListener):
             return [addr.packed for addr in self._ipv4_addresses]
         return [addr.packed for addr in self._ipv6_addresses]
 
+    @critical_section
     def async_clear_cache(self) -> None:
         """Clear the cache for this service info."""
         self._dns_address_cache = None
@@ -391,6 +401,7 @@ class ServiceInfo(RecordUpdateListener):
 
         return True
 
+    @critical_section
     def async_update_records(self, zc: Zeroconf, now: float_, records: list[RecordUpdate_]) -> None:
         """Merge a batch of record updates into this object and wake any waiters."""
         new_records_futures = self._new_records_futures
@@ -415,13 +426,14 @@ class ServiceInfo(RecordUpdateListener):
 
     async def async_wait(self, timeout: float, loop: asyncio.AbstractEventLoop | None = None) -> None:
         """Suspend the calling task for timeout milliseconds, or less when new records arrive."""
-        if not self._new_records_futures:
-            self._new_records_futures = set()
-        await wait_for_future_set_or_timeout(
-            loop or asyncio.get_running_loop(), self._new_records_futures, timeout
-        )
+        with critical_section(self):
+            if not self._new_records_futures:
+                self._new_records_futures = set()
+            futures = self._new_records_futures
+        await wait_for_future_set_or_timeout(loop or asyncio.get_running_loop(), futures, timeout)
 
     @property
+    @critical_section
     def decoded_properties(self) -> dict[str, str | None]:
         """Return properties as strings."""
         if self._decoded_properties is None:
@@ -468,6 +480,7 @@ class ServiceInfo(RecordUpdateListener):
         """Build a set of address records plus an NSEC asserting which address types exist."""
         return self._get_address_and_nsec_records(override_ttl)
 
+    @critical_section
     def get_name(self) -> str:
         """Instance name with the service type stripped."""
         return self._name[: len(self._name) - len(self.type) - 1]
@@ -493,11 +506,13 @@ class ServiceInfo(RecordUpdateListener):
         return self._load_from_cache(zc, now or current_time_millis())
 
     @property
+    @critical_section
     def name(self) -> str:
         """The complete instance name, including the type and domain."""
         return self._name
 
     @name.setter
+    @critical_section
     def name(self, name: str) -> None:
         """Replace the name and reset the key."""
         self._name = name
@@ -506,6 +521,7 @@ class ServiceInfo(RecordUpdateListener):
         self._dns_pointer_cache = None
         self._dns_text_cache = None
 
+    @critical_section
     def parsed_addresses(self, version: IPVersion = IPVersion.All) -> list[str]:
         """List addresses in their parsed string form.
 
@@ -517,6 +533,7 @@ class ServiceInfo(RecordUpdateListener):
         """
         return [str_without_scope_id(addr) for addr in self._ip_addresses_by_version_value(version.value)]
 
+    @critical_section
     def parsed_scoped_addresses(self, version: IPVersion = IPVersion.All) -> list[str]:
         """Equivalent to parsed_addresses, with the exception that IPv6 Link-Local
         addresses are qualified with %<interface_index> when available
@@ -530,6 +547,7 @@ class ServiceInfo(RecordUpdateListener):
         return [str(addr) for addr in self._ip_addresses_by_version_value(version.value)]
 
     @property
+    @critical_section
     def properties(self) -> dict[bytes, bytes | None]:
         """Return properties as bytes."""
         if self._properties is None:
@@ -564,6 +582,7 @@ class ServiceInfo(RecordUpdateListener):
             )
         )
 
+    @critical_section
     def set_server_if_missing(self) -> None:
         """Set the server if it is missing.
 
@@ -602,6 +621,7 @@ class ServiceInfo(RecordUpdateListener):
         for answer in known_answers:
             out.add_answer_at_time(answer, now)
 
+    @critical_section
     def _dns_address_nsec(self, override_ttl: int_ | None) -> DNSNsec | None:
         cacheable = override_ttl is None
         if self._dns_address_nsec_cache is not None and cacheable:
@@ -627,6 +647,7 @@ class ServiceInfo(RecordUpdateListener):
             self._dns_address_nsec_cache = record
         return record
 
+    @critical_section
     def _dns_addresses(
         self,
         override_ttl: int_ | None,
@@ -655,6 +676,7 @@ class ServiceInfo(RecordUpdateListener):
             self._dns_address_cache = records
         return records
 
+    @critical_section
     def _dns_pointer(self, override_ttl: int_ | None) -> DNSPointer:
         """Return DNSPointer from ServiceInfo."""
         cacheable = override_ttl is None
@@ -672,6 +694,7 @@ class ServiceInfo(RecordUpdateListener):
             self._dns_pointer_cache = record
         return record
 
+    @critical_section
     def _dns_service(self, override_ttl: int_ | None) -> DNSService:
         """Return DNSService from ServiceInfo."""
         cacheable = override_ttl is None
@@ -695,6 +718,7 @@ class ServiceInfo(RecordUpdateListener):
             self._dns_service_cache = record
         return record
 
+    @critical_section
     def _dns_text(self, override_ttl: int_ | None) -> DNSText:
         """Return DNSText from ServiceInfo."""
         cacheable = override_ttl is None
@@ -719,6 +743,7 @@ class ServiceInfo(RecordUpdateListener):
             for k, v in self.properties.items()
         }
 
+    @critical_section
     def _generate_request_query(
         self, zc: Zeroconf, now: float_, question_type: DNSQuestionType
     ) -> DNSOutgoing:
@@ -747,6 +772,7 @@ class ServiceInfo(RecordUpdateListener):
             )
         return out
 
+    @critical_section
     def _get_address_and_nsec_records(self, override_ttl: int_ | None) -> set[DNSRecord]:
         """Build a set of address records plus an NSEC asserting which address types exist."""
         cacheable = override_ttl is None
@@ -808,6 +834,7 @@ class ServiceInfo(RecordUpdateListener):
     def _get_random_delay(self) -> int_:
         return randint(*_AVOID_SYNC_DELAY_RANDOM_INTERVAL)
 
+    @critical_section
     def _ip_addresses_by_version_value(
         self, version_value: int_
     ) -> list[ZeroconfIPv4Address] | list[ZeroconfIPv6Address]:
@@ -819,6 +846,7 @@ class ServiceInfo(RecordUpdateListener):
         return self._ipv6_addresses
 
     @property
+    @critical_section
     def _is_complete(self) -> bool:
         """The ServiceInfo has all expected properties.
 
@@ -830,6 +858,7 @@ class ServiceInfo(RecordUpdateListener):
         return bool(self._txt_seen and (self._ipv4_addresses or self._ipv6_addresses))
 
     @property
+    @critical_section
     def _is_denied(self) -> bool:
         """Every address type this request needs was denied via NSEC (RFC 6762 section 6.1)."""
         query_types = self._query_record_types
@@ -837,6 +866,7 @@ class ServiceInfo(RecordUpdateListener):
             _TYPE_AAAA not in query_types or (self._ipv6_denied and not self._ipv6_addresses)
         )
 
+    @critical_section
     def _load_from_cache(self, zc: Zeroconf, now: float_) -> bool:
         """Populate the service info from the cache.
 
@@ -1010,6 +1040,7 @@ class ServiceInfo(RecordUpdateListener):
         else:
             self._ipv6_addresses = self._get_ip_addresses_from_cache_lifo(zc, now, _TYPE_AAAA)
 
+    @critical_section
     def _set_properties(self, properties: dict[str | bytes, str | bytes | None]) -> None:
         list_: list[bytes] = []
         properties_contain_str = False
@@ -1106,6 +1137,7 @@ class AddressResolver(ServiceInfo):
         self._query_record_types = _TYPE_A_AAAA_RECORDS
 
     @property
+    @critical_section
     def _is_complete(self) -> bool:
         """The ServiceInfo has all expected properties."""
         return bool(self._ipv4_addresses) or bool(self._ipv6_addresses)
@@ -1120,6 +1152,7 @@ class AddressResolverIPv4(ServiceInfo):
         self._query_record_types = _TYPE_A_RECORDS
 
     @property
+    @critical_section
     def _is_complete(self) -> bool:
         """The ServiceInfo has all expected properties."""
         return bool(self._ipv4_addresses)
@@ -1134,6 +1167,7 @@ class AddressResolverIPv6(ServiceInfo):
         self._query_record_types = _TYPE_AAAA_RECORDS
 
     @property
+    @critical_section
     def _is_complete(self) -> bool:
         """The ServiceInfo has all expected properties."""
         return bool(self._ipv6_addresses)

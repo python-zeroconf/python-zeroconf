@@ -22,6 +22,9 @@ cdef unsigned int _MIN_SCHEDULED_RECORD_EXPIRATION
 cdef unsigned int _MAX_CACHE_RECORDS
 
 
+cdef object _get_threadsafe(cython.dict store, object key)
+
+
 @cython.locals(record_cache=dict)
 cdef _remove_key(cython.dict cache, object key, DNSRecord record)
 

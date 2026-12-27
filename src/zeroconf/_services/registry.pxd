@@ -16,6 +16,7 @@ cdef class ServiceRegistry:
     )
     cdef cython.list _async_get_by_index(self, cython.dict records, str key)
 
+    @cython.locals(key=str, type_key=str, server_key=str)
     cdef _add(self, ServiceInfo info)
 
     @cython.locals(
@@ -23,6 +24,7 @@ cdef class ServiceRegistry:
         old_service_info=ServiceInfo,
         type_bucket=cython.dict,
         server_bucket=cython.dict,
+        key=str,
         type_key=str,
         server_key=str,
     )
