@@ -37,6 +37,12 @@ from .answers import (
     construct_outgoing_unicast_answers,
 )
 
+try:
+    from .._cython_compat import critical_section
+except ImportError:  # pragma: no cover
+    # Never reached: Cython only recognises the directive when it is imported from cython.
+    from cython import critical_section  # type: ignore[no-redef]
+
 _RESPOND_IMMEDIATE_TYPES = {_TYPE_NSEC, _TYPE_SRV, *_ADDRESS_RECORD_TYPES}
 
 _EMPTY_SERVICES_LIST: list[ServiceInfo] = []
@@ -305,7 +311,10 @@ class QueryHandler:
             answers: list[DNSAddress] = []
             additionals: set[DNSRecord] = set()
             type_seen = False
-            for dns_address in service._dns_addresses(None, _IPVersion_ALL):
+            with critical_section(service):
+                dns_addresses = service._dns_addresses(None, _IPVersion_ALL)
+                nsec = service._dns_address_nsec(None)
+            for dns_address in dns_addresses:
                 if dns_address.type != type_:
                     additionals.add(dns_address)
                 else:
@@ -313,15 +322,12 @@ class QueryHandler:
                     if not known_answers.suppresses(dns_address):
                         answers.append(dns_address)
             if answers:
-                nsec = service._dns_address_nsec(None)
                 if nsec is not None:
                     additionals.add(nsec)
                 for answer in answers:
                     answer_set[answer] = additionals
-            elif not type_seen and type_ in _ADDRESS_RECORD_TYPES:
-                nsec = service._dns_address_nsec(None)
-                if nsec is not None:
-                    answer_set[nsec] = set()
+            elif not type_seen and type_ in _ADDRESS_RECORD_TYPES and nsec is not None:
+                answer_set[nsec] = set()
 
     def _add_pointer_answers(
         self,
@@ -333,14 +339,15 @@ class QueryHandler:
         for service in services:
             # Add recommended additional answers according to
             # https://tools.ietf.org/html/rfc6763#section-12.1.
-            dns_pointer = service._dns_pointer(None)
-            if known_answers.suppresses(dns_pointer):
-                continue
-            answer_set[dns_pointer] = {
-                service._dns_service(None),
-                service._dns_text(None),
-                *service._get_address_and_nsec_records(None),
-            }
+            with critical_section(service):
+                dns_pointer = service._dns_pointer(None)
+                if known_answers.suppresses(dns_pointer):
+                    continue
+                answer_set[dns_pointer] = {
+                    service._dns_service(None),
+                    service._dns_text(None),
+                    *service._get_address_and_nsec_records(None),
+                }
 
     def _add_service_type_enumeration_query_answers(
         self,
