@@ -125,6 +125,7 @@ class DNSCache:
             # later in the heap and will be removed when it reaches the top.
             record = when_record[1]
             if self._expirations.get(record) == when:
+                del self._expirations[record]
                 expired.append(record)
 
         self._maybe_rebuild_heap()

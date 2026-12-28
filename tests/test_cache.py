@@ -458,6 +458,21 @@ async def test_cache_heap_multi_name_cleanup() -> None:
     assert not cache.async_entries_with_name(name), cache._expire_heap
 
 
+def test_cache_expire_duplicate_heap_entry_after_readd() -> None:
+    """A re-added record with the same expiry expires once without a KeyError."""
+    cache = r.DNSCache()
+    record = _addr("device.local.", 1, ttl=2, created=1000.0)
+    cache.async_add_records([record])
+    cache.async_remove_records([record])
+    cache.async_add_records([record])
+
+    expired = cache.async_expire(1000.0 + 2000.0)
+
+    assert expired == [record]
+    assert not cache.async_entries_with_name("device.local.")
+    assert not cache._expirations
+
+
 @pytest.mark.asyncio
 async def test_cache_heap_pops_order() -> None:
     """Test cache heap is popped in order."""
