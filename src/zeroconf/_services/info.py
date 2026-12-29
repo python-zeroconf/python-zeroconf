@@ -192,7 +192,7 @@ class ServiceInfo(RecordUpdateListener):
         host_ttl: int = _DNS_HOST_TTL,
         other_ttl: int = _DNS_OTHER_TTL,
         *,
-        addresses: Sequence[bytes | str] | None = None,
+        addresses: Sequence[bytes | str | int] | None = None,
         parsed_addresses: list[str] | None = None,
         interface_index: int | None = None,
     ) -> None:
@@ -270,7 +270,7 @@ class ServiceInfo(RecordUpdateListener):
         return self.addresses_by_version(IPVersion.V4Only)
 
     @addresses.setter
-    def addresses(self, value: Sequence[bytes | str]) -> None:
+    def addresses(self, value: Sequence[bytes | str | int]) -> None:
         """Replace the addresses list.
 
         This replaces all currently stored addresses, both IPv4 and IPv6.
@@ -282,10 +282,15 @@ class ServiceInfo(RecordUpdateListener):
         self._get_address_and_nsec_records_cache = None
 
         for address in value:
-            if len(address) == 16 and self.interface_index is not None:
-                addr = ip_bytes_and_scope_to_address(address, self.interface_index)
-            else:
-                addr = cached_ip_addresses(address)
+            addr = cached_ip_addresses(address)
+            if (
+                addr is not None
+                and self.interface_index is not None
+                and addr.version == 6
+                and addr.is_link_local
+                and addr.scope_id is None
+            ):
+                addr = ip_bytes_and_scope_to_address(addr.packed, self.interface_index)
             if addr is None:
                 raise TypeError(
                     "Addresses must either be IPv4 or IPv6 strings, bytes, or integers;"
