@@ -793,6 +793,22 @@ def test_multiple_addresses():
             ]
 
 
+def test_integer_and_string_addresses_with_interface_index():
+    """Integer addresses are accepted, and scope is applied by address, not length."""
+    type_ = "_http._tcp.local."
+    registration_name = f"xxxyyy.{type_}"
+    desc = {"path": "/healthz/"}
+    info = make_service_info(
+        type_,
+        registration_name,
+        properties=desc,
+        addresses=[int(ip_address("10.7.4.2")), int(ip_address("fe80::1")), "fe80::1%12345678"],
+        interface_index=12,
+    )
+    assert info.parsed_addresses() == ["10.7.4.2", "fe80::1", "fe80::1"]
+    assert info.parsed_scoped_addresses() == ["10.7.4.2", "fe80::1%12", "fe80::1%12345678"]
+
+
 def test_scoped_addresses_from_cache():
     type_ = "_http._tcp.local."
     registration_name = f"scoped.{type_}"
