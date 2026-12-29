@@ -12,7 +12,7 @@ import platform
 import socket
 import sys
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from functools import cache
 from threading import Event
 from typing import Any
@@ -95,7 +95,7 @@ def make_service_info(
     port: int = 80,
     properties: dict | bytes | None = None,
     server: str = "spare-rig.local.",
-    addresses: list[bytes] | None = None,
+    addresses: Sequence[bytes | str | int] | None = None,
     parsed_addresses: list[str] | None = None,
     interface_index: int | None = None,
     host_ttl: int | None = None,
